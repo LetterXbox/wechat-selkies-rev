@@ -14,7 +14,7 @@ All API paths below are relative to `<base-url>/api/pelorus/`.
 1. Call `GET desktop` to list open windows. Locate the WeChat window by `app_id` and `title` and take its numeric `id` from the current response.
    - If `"wm": false` is returned, Selkies's built-in window manager (`SELKIES_WM=true`) is not active and Pelorus cannot locate or drive windows.
    - If the window is still on the QR-code or phone-confirmation screen, stop and ask the user to finish signing in through the browser UI.
-2. Call `GET window/{id}/outline` for a compact text summary, or `GET window/{id}/tree` for the full AT-SPI accessibility tree (`name`, `role`, `state`, `bounds`, `rect`, `scale`). Prefer accessibility inspection over screenshots.
+2. Call `GET window/{id}/outline` for a compact text summary with clickable screen pixel points, or `GET window/{id}/tree` for the full AT-SPI accessibility tree (`id`, `title`, `rect`, and nested nodes with `name`, `role`, `states`, and screen-pixel `bounds`). Prefer accessibility inspection over screenshots.
 3. Call `GET tools` to inspect the exact tool schemas enabled on this container (`SELKIES_COMMAND_ENABLED` is `false` by default, so shell execution is disabled unless explicitly opted in).
 
 ## 2. Drive controls reliably
@@ -30,7 +30,7 @@ All API paths below are relative to `<base-url>/api/pelorus/`.
    {"name": "click", "arguments": {"ref": "e41"}}
    ```
    Every new `look` on a window retires its previous references. Re-run `look` or re-read `window/{id}/tree` after every navigation or view change to verify what is actually open.
-4. **Scaled-coordinate fallback:** If a reference click lands offset under HiDPI scaling, read the control's `bounds` and the window's `rect` and `scale` from `GET window/{id}/tree`, pick a point inside the intersection of the control's `bounds` and the visible root bounds, multiply the offset from the root origin by `scale`, add `rect`'s screen origin, and pass those coordinates via `click`'s `at` argument.
+4. **Coordinate fallback:** If a reference is missing or retired, run `look` again first. If you need to target an element directly by coordinate, use the exact screen point printed by `GET window/{id}/outline` or a point inside the intersection of the node's screen-pixel `bounds` and the top-level `rect` returned by `GET window/{id}/tree` — do not apply extra manual scale multipliers or origin offsets, because `outline` and `tree` already report coordinates in action pixels.
 
 ## 3. Finding chats, reading messages, and sending safely
 

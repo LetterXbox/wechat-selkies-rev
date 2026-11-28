@@ -94,10 +94,25 @@ jobs:
 
       - name: Assert Pelorus refuses to start without authentication by default
         run: |
-          if docker run --rm --network none -e SELKIES_PELORUS=true wechat-selkies-rev:ci-check; then
-            echo "Expected SELKIES_PELORUS=true without auth to fail closed" >&2
-            exit 1
-          fi
+          for case_name in no_password placeholder_passwd whitespace_token; do
+            case "${case_name}" in
+              no_password)
+                extra_args=() ;;
+              placeholder_passwd)
+                extra_args=(-e PASSWD=mypasswd) ;;
+              whitespace_token)
+                extra_args=(-e "SELKIES_MASTER_TOKEN=   ") ;;
+            esac
+            set +e
+            output="$(docker run --rm --network none -e SELKIES_PELORUS=true "${extra_args[@]}" wechat-selkies-rev:ci-check 2>&1)"
+            rc=$?
+            set -e
+            echo "=== Pelorus guard case: ${case_name} (rc=${rc}) ==="
+            echo "${output}"
+            test "${rc}" -ne 0
+            grep -Fq "SELKIES_PELORUS=true requires" <<< "${output}"
+            ! grep -Fq "[wechat-bootstrap]" <<< "${output}"
+          done
 
   publish:
     name: Publish multi-arch GHCR image

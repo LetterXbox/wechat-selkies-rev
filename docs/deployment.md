@@ -74,7 +74,20 @@ Pelorus is **disabled by default** (`SELKIES_PELORUS=false`) and refuses to star
 
 1. **Recommended (container Basic Auth):** Set `SELKIES_PELORUS=true` alongside `PASSWORD` (or a mounted secret file via `SELKIES_BASIC_AUTH_PASSWORD_FILE`) and optional `CUSTOM_USER` (defaults to `abc`).
    - **Behind Authelia / SSO without a second browser login prompt:** Keep `PASSWORD` enabled on the container so its published port is never unauthenticated on the LAN, and configure your reverse proxy (after Authelia succeeds) to inject `Authorization: Basic <base64(user:password)>` upstream. Browsers sign in only through SSO, while AI agents authenticate directly to `/api/pelorus/` using HTTP Basic credentials.
-2. **Isolated loopback / proxy-only network only:** If your deployment intentionally leaves `PASSWORD` unset and binds port `3000` strictly to `127.0.0.1` or an isolated Docker/tailnet network that cannot be reached from the LAN, you may opt in explicitly with `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`. Never set this on a host port exposed to a shared LAN.
+2. **Isolated loopback / proxy-only network only:** If your deployment intentionally leaves `PASSWORD` unset, you must isolate **both** container listeners (disable HTTPS `:3001` with `SELKIES_HTTPS_PORT=0` and replace `docker-compose.yml`'s `ports` list so `3012:3001` is not published on `0.0.0.0`) and opt in explicitly with `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`. For example, via `compose.pelorus-loopback.yml`:
+
+   ```yaml
+   services:
+     wechat-selkies-rev:
+       ports: !reset
+         - "127.0.0.1:${WECHAT_HTTP_PORT:-3011}:3000"
+       environment:
+         - SELKIES_HTTPS_PORT=0
+         - SELKIES_PELORUS=true
+         - WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true
+   ```
+
+   Never set `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true` when either port `3000` or port `3001` is reachable from a shared LAN.
 
 ### Installing the agent skill
 
@@ -123,7 +136,7 @@ Set these variables in `.env`; `docker-compose.yml` forwards them to the contain
 | `SELKIES_PELORUS` | `false` | Enable native Rust Pelorus HTTP API under `/api/pelorus/` (requires container auth unless `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`). |
 | `SELKIES_COMMAND_ENABLED` | `false` | Allow command execution (including Pelorus's `shell` tool); keep `false` unless explicitly needed. |
 | `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED` | `false` | Explicit override allowing `SELKIES_PELORUS=true` without container auth on loopback/isolated proxy networks only. |
-| `PUID`, `PGID` | `1000` | Owner UID and GID for `/config`. |
+| `PUID`, `PGID` | `1000` | Owner UID and GID for `/config`. Keep these aligned with an existing `/config` volume's owner (or `chown` the volume on the host when changing them); startup verifies access to existing profile directories before launching. |
 | `TZ`, `LC_ALL` | `Asia/Shanghai`, `zh_CN.UTF-8` | Container timezone and locale. |
 | `DRINODE`, `DRI_NODE` | `/dev/dri/renderD128` | DRM render nodes for Xvfb Glamor rendering and VA-API encoding. |
 | `DISABLE_DRI3` | `false` | Set `true` to disable Xvfb Glamor/DRI3 rendering while troubleshooting a GPU. |

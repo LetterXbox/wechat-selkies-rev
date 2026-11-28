@@ -6,10 +6,15 @@ fail() {
   exit 1
 }
 
-setting_value() {
-  local value="${1%%|*}"
+trim_ws() {
+  local value="${1:-}"
   value="${value#"${value%%[![:space:]]*}"}"
   printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+setting_value() {
+  local value="${1%%|*}"
+  trim_ws "${value}"
 }
 
 is_true() {
@@ -20,12 +25,13 @@ is_true() {
 }
 
 # Remove the base image placeholder password so it is never silently active.
-if [[ "${PASSWD:-}" == "mypasswd" ]]; then
+if [[ "$(trim_ws "${PASSWD:-}")" == "mypasswd" ]]; then
   unset PASSWD
 fi
 
-for var in PASSWORD SELKIES_BASIC_AUTH_PASSWORD SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD SELKIES_MASTER_TOKEN SELKIES_ENABLE_BASIC_AUTH; do
-  if [[ -z "${!var:-}" ]]; then
+# Match Selkies's settings parser, which treats whitespace-only overrides as unset.
+for var in PASSWORD SELKIES_BASIC_AUTH_PASSWORD PASSWD SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD SELKIES_MASTER_TOKEN SELKIES_ENABLE_BASIC_AUTH; do
+  if [[ -z "$(trim_ws "${!var:-}")" ]]; then
     unset "${var}"
   fi
 done
@@ -38,6 +44,11 @@ if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
   if [[ ! -f "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" || ! -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" ]]; then
     fail "Cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
   fi
+  pw_file_contents="$(tr -d '\r\n' < "${SELKIES_BASIC_AUTH_PASSWORD_FILE}")"
+  if [[ -z "$(trim_ws "${pw_file_contents}")" ]]; then
+    fail "SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE}) is empty."
+  fi
+  unset pw_file_contents
 fi
 
 if (( EUID == 0 )) && [[ -n "${TZ:-}" && -e "/usr/share/zoneinfo/${TZ}" ]]; then
@@ -46,7 +57,7 @@ if (( EUID == 0 )) && [[ -n "${TZ:-}" && -e "/usr/share/zoneinfo/${TZ}" ]]; then
 fi
 
 has_basic_password="false"
-if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD:-}" || -n "${PASSWORD:-}" || -n "${PASSWD:-}" || -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+if [[ -n "$(trim_ws "${SELKIES_BASIC_AUTH_PASSWORD:-}")" || -n "$(trim_ws "${PASSWORD:-}")" || -n "$(trim_ws "${PASSWD:-}")" || -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
   has_basic_password="true"
 fi
 
@@ -62,7 +73,7 @@ export SELKIES_BASIC_AUTH_USER="${SELKIES_BASIC_AUTH_USER:-${CUSTOM_USER:-abc}}"
 
 if is_true "${SELKIES_PELORUS:-false}"; then
   has_pelorus_auth="false"
-  if [[ -n "${SELKIES_MASTER_TOKEN:-}" ]]; then
+  if [[ -n "$(trim_ws "${SELKIES_MASTER_TOKEN:-}")" ]]; then
     has_pelorus_auth="true"
   elif is_true "${SELKIES_ENABLE_BASIC_AUTH:-false}" && [[ "${has_basic_password}" == "true" ]]; then
     has_pelorus_auth="true"
@@ -85,9 +96,10 @@ export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-WeChat}}"
 export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
 export QT_LINUX_ACCESSIBILITY_ALWAYS_ON="${QT_LINUX_ACCESSIBILITY_ALWAYS_ON:-1}"
 
+# Force software rendering in Xvfb while leaving DRI_NODE intact for VA-API encoding.
 if is_true "${DISABLE_DRI3:-false}"; then
-  export SELKIES_GPU_ACCELERATED="false"
-  unset DRINODE SELKIES_RENDER_DRI
+  export SELKIES_RENDER_DRI="/nonexistent/dri3-disabled"
+  unset DRINODE
 fi
 
 if is_true "${NO_GAMEPAD:-false}"; then
@@ -98,7 +110,6 @@ fi
 migrate_openbox_config() {
   local ob_dir="/config/.config/openbox"
   local rc="${ob_dir}/rc.xml"
-  local search_rule='<application class="wechat" type="utility" title="wechat"><focus>no</focus><maximized>no</maximized></application>'
 
   if [[ ! -d "${ob_dir}" ]]; then
     return 0
@@ -117,20 +128,90 @@ migrate_openbox_config() {
   fi
 
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
-    sed -i \
-      -e '/<dock>/,/<\/dock>/s/<position>[^<]*<\/position>/<position>TopLeft<\/position>/' \
-      -e '/<dock>/,/<\/dock>/s/<noStrut>no<\/noStrut>/<noStrut>yes<\/noStrut>/' \
-      "${rc}"
+    python3 - "${rc}" <<'PY'
+import os
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
-    if ! grep -Eq '<application[^>]*class="wechat"[^>]*type="utility"' "${rc}"; then
-      if grep -q '<application class="wechat">' "${rc}"; then
-        sed -i "0,/<application class=\"wechat\">/s|<application class=\"wechat\">|${search_rule}\n    <application class=\"wechat\">|" "${rc}"
-      elif grep -q '</applications>' "${rc}"; then
-        sed -i "0,/<\/applications>/s|</applications>|  ${search_rule}\n  </applications>|" "${rc}"
-      elif grep -q '</openbox_config>' "${rc}"; then
-        sed -i "0,/<\/openbox_config>/s|</openbox_config>|  <applications>\n    ${search_rule}\n  </applications>\n</openbox_config>|" "${rc}"
-      fi
-    fi
+rc_path = sys.argv[1]
+try:
+    tree = ET.parse(rc_path)
+except ET.ParseError as exc:
+    print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+root = tree.getroot()
+ns = ""
+if root.tag.startswith("{"):
+    ns = root.tag[1:].split("}", 1)[0]
+    ET.register_namespace("", ns)
+
+
+def qname(local: str) -> str:
+    return f"{{{ns}}}{local}" if ns else local
+
+
+dock = root.find(qname("dock"))
+if dock is not None:
+    pos = dock.find(qname("position"))
+    if pos is not None:
+        pos.text = "TopLeft"
+    no_strut = dock.find(qname("noStrut"))
+    if no_strut is not None and (no_strut.text or "").strip().lower() == "no":
+        no_strut.text = "yes"
+
+# selkies-wm reads only the first <applications> block; merge any legacy extra blocks into it.
+app_blocks = root.findall(qname("applications"))
+if app_blocks:
+    first_apps = app_blocks[0]
+    for extra in app_blocks[1:]:
+        for child in list(extra):
+            first_apps.append(child)
+        root.remove(extra)
+else:
+    first_apps = ET.SubElement(root, qname("applications"))
+
+has_popup_rule = any(
+    el.tag == qname("application")
+    and el.get("class") == "wechat"
+    and el.get("type") == "utility"
+    for el in first_apps
+)
+
+if not has_popup_rule:
+    popup = ET.Element(
+        qname("application"),
+        {"class": "wechat", "type": "utility", "title": "wechat"},
+    )
+    focus = ET.SubElement(popup, qname("focus"))
+    focus.text = "no"
+    maximized = ET.SubElement(popup, qname("maximized"))
+    maximized.text = "no"
+
+    insert_idx = len(first_apps)
+    for idx, el in enumerate(first_apps):
+        if el.tag == qname("application") and el.get("class") in ("wechat", "*"):
+            insert_idx = idx
+            break
+    first_apps.insert(insert_idx, popup)
+
+ET.indent(tree, space="  ")
+parent = os.path.dirname(rc_path)
+fd, tmp_path = tempfile.mkstemp(prefix=".rc.xml.", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as handle:
+        tree.write(handle, encoding="utf-8", xml_declaration=True)
+        handle.write(b"\n")
+    os.chmod(tmp_path, os.stat(rc_path).st_mode & 0o777)
+    os.replace(tmp_path, rc_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
   fi
 }
 
@@ -145,6 +226,17 @@ select_wechat_icon() {
     if [[ -r "${candidate}" ]]; then
       export SELKIES_UI_ICON="${candidate}"
       return 0
+    fi
+  done
+}
+
+verify_profile_access() {
+  for path in /config /config/.config /config/.config/openbox /config/.local /config/.xwechat /config/xwechat_files; do
+    if [[ -e "${path}" || -L "${path}" ]]; then
+      if [[ ! -d "${path}" || ! -r "${path}" || ! -w "${path}" || ! -x "${path}" ]]; then
+        echo "[wechat-entrypoint] Error: UID:GID $(id -u):$(id -g) cannot access ${path}. Match PUID/PGID to the existing /config volume owner or chown the volume on the host." >&2
+        exit 1
+      fi
     fi
   done
 }
@@ -183,6 +275,8 @@ if (( EUID == 0 )); then
     fi
   done
 
+  mkdir -pm1777 /dev/input /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
+
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
   mkdir -p /config "${cache_dir}" /var/lib/wechat-selkies
   /usr/local/bin/wechat-supervisor bootstrap
@@ -193,6 +287,8 @@ if (( EUID == 0 )); then
   if ! "${session_cmd[@]}" sh -c 'test -w /config && test -x /config'; then
     chown "${uid}:${gid}" /config || fail "Cannot make /config writable for ${uid}:${gid}."
   fi
+
+  "${session_cmd[@]}" bash -c "$(declare -f verify_profile_access); verify_profile_access"
 
   if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]] && ! "${session_cmd[@]}" test -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}"; then
     fail "Session user ${uid}:${gid} cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
@@ -221,6 +317,7 @@ if [[ ! -x /usr/bin/wechat ]]; then
 fi
 
 select_wechat_icon
+verify_profile_access
 if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
   export SELKIES_HTTPS_CERT="${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}"
   export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
