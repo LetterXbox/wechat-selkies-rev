@@ -264,18 +264,18 @@ migrate_openbox_config() {
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
     /usr/bin/python3 -I -S - "${rc}" <<'PY'
 import os
-import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 rc_path = sys.argv[1]
 try:
-    raw_text = open(rc_path, "r", encoding="utf-8").read()
+    raw_bytes = open(rc_path, "rb").read()
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-    root = ET.fromstring(raw_text, parser=parser)
+    root = ET.fromstring(raw_bytes, parser=parser)
     tree = ET.ElementTree(root)
-except (OSError, UnicodeDecodeError, ET.ParseError) as exc:
+except (OSError, ET.ParseError) as exc:
     print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
     sys.exit(0)
 
@@ -344,19 +344,55 @@ if not has_popup_rule:
 if not changed:
     sys.exit(0)
 
-root_local = root.tag.split("}", 1)[-1]
-m_open = re.search(rf"<(?:[A-Za-z_][\w.-]*:)?{re.escape(root_local)}\b", raw_text)
-m_close = None
-for m in re.finditer(rf"</(?:[A-Za-z_][\w.-]*:)?{re.escape(root_local)}\s*>", raw_text):
-    m_close = m
-prolog = raw_text[: m_open.start()] if m_open else '<?xml version="1.0" encoding="UTF-8"?>\n'
-epilog = raw_text[m_close.end() :] if m_close else "\n"
-if not epilog.endswith("\n"):
-    epilog += "\n"
+# Locate root element boundaries via expat so comments containing tag text and self-closing roots work.
+root_start = None
+root_end_after = None
+depth = 0
+ep = expat.ParserCreate()
+
+
+def on_start(_name, _attrs):
+    global depth, root_start
+    if depth == 0 and root_start is None:
+        root_start = ep.CurrentByteIndex
+    depth += 1
+
+
+def on_end(_name):
+    global depth, root_end_after
+    depth -= 1
+    if depth == 0:
+        end_pos = ep.CurrentByteIndex
+        if raw_bytes[end_pos : end_pos + 2] == b"</":
+            gt = raw_bytes.find(b">", end_pos)
+            if gt != -1:
+                root_end_after = gt + 1
+        else:
+            root_end_after = end_pos
+
+
+ep.StartElementHandler = on_start
+ep.EndElementHandler = on_end
+try:
+    ep.Parse(raw_bytes, True)
+except expat.ExpatError as exc:
+    print(f"[wechat-entrypoint] Warning: could not locate XML boundaries in {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+prolog = raw_bytes[:root_start] if root_start is not None else b'<?xml version="1.0" encoding="UTF-8"?>\n'
+epilog = raw_bytes[root_end_after:] if root_end_after is not None else b"\n"
+if not epilog.endswith(b"\n"):
+    epilog += b"\n"
 
 ET.indent(tree, space="  ")
-serialized = ET.tostring(root, encoding="unicode")
-output = (prolog + serialized + epilog).encode("utf-8")
+output = prolog + ET.tostring(root, encoding="utf-8") + epilog
+
+# Validate serialized XML before replacing the operator's file.
+try:
+    ET.fromstring(output)
+except ET.ParseError as exc:
+    print(f"[wechat-entrypoint] Warning: migrated XML failed validation, leaving {rc_path} unchanged: {exc}", file=sys.stderr)
+    sys.exit(0)
 
 parent = os.path.dirname(rc_path)
 fd, tmp_path = tempfile.mkstemp(prefix=".rc.xml.", dir=parent)

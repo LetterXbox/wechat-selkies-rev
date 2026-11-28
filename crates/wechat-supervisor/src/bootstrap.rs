@@ -550,6 +550,12 @@ fn stage_reader_to_verified_deb(
     }
 }
 
+enum StreamOutcome {
+    Ok(String),
+    Oversized(String),
+    Retryable(anyhow::Error),
+}
+
 fn download_and_hash_in_dir(url: &str, dir: &PinnedDir, tmp_name: &str) -> Result<String> {
     eprintln!("[wechat-bootstrap] Downloading official WeChat package from {url}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -562,16 +568,22 @@ fn download_and_hash_in_dir(url: &str, dir: &PinnedDir, tmp_name: &str) -> Resul
     let mut last_err = None;
     for attempt in 1..=3 {
         dir.unlink(tmp_name);
-        let attempt_result = agent
+        let outcome = match agent
             .get(url)
             .header("User-Agent", "wechat-selkies-rev/0.1")
             .call()
-            .map_err(anyhow::Error::from)
-            .and_then(|resp| stream_response_to_dir(resp, dir, tmp_name));
+        {
+            Ok(resp) => stream_response_to_dir(resp, dir, tmp_name),
+            Err(err) => StreamOutcome::Retryable(anyhow::Error::from(err)),
+        };
 
-        match attempt_result {
-            Ok(digest) => return Ok(digest),
-            Err(err) => {
+        match outcome {
+            StreamOutcome::Ok(digest) => return Ok(digest),
+            StreamOutcome::Oversized(msg) => {
+                dir.unlink(tmp_name);
+                bail!("{msg}");
+            }
+            StreamOutcome::Retryable(err) => {
                 eprintln!("[wechat-bootstrap] Download attempt {attempt}/3 failed: {err}");
                 dir.unlink(tmp_name);
                 last_err = Some(err.to_string());
@@ -589,21 +601,50 @@ fn stream_response_to_dir(
     resp: ureq::http::Response<ureq::Body>,
     dir: &PinnedDir,
     tmp_name: &str,
-) -> Result<String> {
+) -> StreamOutcome {
+    if let Some(len) = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if len > MAX_DEB_BYTES {
+            return StreamOutcome::Oversized(format!(
+                "download exceeds maximum allowed package size ({len} > {MAX_DEB_BYTES} bytes)"
+            ));
+        }
+    }
     let mut reader = resp.into_body().into_reader();
-    let mut out = dir.create_exclusive_file(tmp_name, 0o600)?;
+    let mut out = match dir.create_exclusive_file(tmp_name, 0o600) {
+        Ok(f) => f,
+        Err(err) => return StreamOutcome::Retryable(err),
+    };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 128 * 1024];
+    let mut total: u64 = 0;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) => return StreamOutcome::Retryable(anyhow::Error::from(err)),
+        };
         if n == 0 {
             break;
         }
+        total = total.saturating_add(n as u64);
+        if total > MAX_DEB_BYTES {
+            return StreamOutcome::Oversized(format!(
+                "download exceeds maximum allowed package size ({MAX_DEB_BYTES} bytes)"
+            ));
+        }
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
+        if let Err(err) = out.write_all(&buf[..n]) {
+            return StreamOutcome::Retryable(anyhow::Error::from(err));
+        }
     }
-    out.flush()?;
-    Ok(hex::encode(hasher.finalize()))
+    if let Err(err) = out.flush() {
+        return StreamOutcome::Retryable(anyhow::Error::from(err));
+    }
+    StreamOutcome::Ok(hex::encode(hasher.finalize()))
 }
 
 fn prune_old_cached_debs(dir: &PinnedDir, arch: &str, keep: &str) {
