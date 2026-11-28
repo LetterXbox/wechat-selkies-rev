@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  echo "[wechat-entrypoint] Error: $*" >&2
+  exit 1
+}
+
+setting_value() {
+  local value="${1%%|*}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+is_true() {
+  local value
+  value="$(setting_value "${1:-}")"
+  value="${value,,}"
+  [[ "${value}" == "true" || "${value}" == "1" ]]
+}
+
+# Remove the base image placeholder password so it is never silently active.
+if [[ "${PASSWD:-}" == "mypasswd" ]]; then
+  unset PASSWD
+fi
+
+for var in PASSWORD SELKIES_BASIC_AUTH_PASSWORD SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD SELKIES_MASTER_TOKEN SELKIES_ENABLE_BASIC_AUTH; do
+  if [[ -z "${!var:-}" ]]; then
+    unset "${var}"
+  fi
+done
+
+if [[ -n "${FILE__PASSWORD:-}" && -z "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  export SELKIES_BASIC_AUTH_PASSWORD_FILE="${FILE__PASSWORD}"
+fi
+
+if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  if [[ ! -f "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" || ! -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" ]]; then
+    fail "Cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
+  fi
+fi
+
+if (( EUID == 0 )) && [[ -n "${TZ:-}" && -e "/usr/share/zoneinfo/${TZ}" ]]; then
+  ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null || true
+  printf '%s\n' "${TZ}" > /etc/timezone 2>/dev/null || true
+fi
+
+has_basic_password="false"
+if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD:-}" || -n "${PASSWORD:-}" || -n "${PASSWD:-}" || -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  has_basic_password="true"
+fi
+
+if [[ -z "${SELKIES_ENABLE_BASIC_AUTH:-}" ]]; then
+  if [[ "${has_basic_password}" == "true" ]]; then
+    export SELKIES_ENABLE_BASIC_AUTH="true"
+  else
+    export SELKIES_ENABLE_BASIC_AUTH="false"
+  fi
+fi
+
+export SELKIES_BASIC_AUTH_USER="${SELKIES_BASIC_AUTH_USER:-${CUSTOM_USER:-abc}}"
+
+if is_true "${SELKIES_PELORUS:-false}"; then
+  has_pelorus_auth="false"
+  if [[ -n "${SELKIES_MASTER_TOKEN:-}" ]]; then
+    has_pelorus_auth="true"
+  elif is_true "${SELKIES_ENABLE_BASIC_AUTH:-false}" && [[ "${has_basic_password}" == "true" ]]; then
+    has_pelorus_auth="true"
+  fi
+
+  if [[ "${has_pelorus_auth}" != "true" ]]; then
+    if is_true "${WECHAT_PELORUS_ALLOW_UNAUTHENTICATED:-false}"; then
+      echo "[wechat-entrypoint] Warning: SELKIES_PELORUS=true without container authentication (WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true). Bind ports to loopback or an authenticated proxy network only." >&2
+    else
+      fail "SELKIES_PELORUS=true requires PASSWORD / SELKIES_BASIC_AUTH_PASSWORD_FILE (or SELKIES_MASTER_TOKEN). If this container is strictly bound to loopback or an isolated reverse-proxy network behind external SSO, set WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true explicitly."
+    fi
+  fi
+fi
+
+export HOME="/config"
+export SELKIES_PORT="${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
+export SELKIES_HTTPS_PORT="${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
+export SELKIES_ENABLE_HTTPS="${SELKIES_ENABLE_HTTPS:-false}"
+export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-WeChat}}"
+export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON="${QT_LINUX_ACCESSIBILITY_ALWAYS_ON:-1}"
+
+if is_true "${DISABLE_DRI3:-false}"; then
+  export SELKIES_GPU_ACCELERATED="false"
+  unset DRINODE SELKIES_RENDER_DRI
+fi
+
+if is_true "${NO_GAMEPAD:-false}"; then
+  export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-false}"
+  export SELKIES_GAMEPAD_ON_START="${SELKIES_GAMEPAD_ON_START:-false}"
+fi
+
+migrate_openbox_config() {
+  local ob_dir="/config/.config/openbox"
+  local rc="${ob_dir}/rc.xml"
+  local search_rule='<application class="wechat" type="utility" title="wechat"><focus>no</focus><maximized>no</maximized></application>'
+
+  if [[ ! -d "${ob_dir}" ]]; then
+    return 0
+  fi
+
+  if [[ -f "${ob_dir}/autostart" && ! -L "${ob_dir}/autostart" ]]; then
+    if ! grep -q "wechat-supervisor" "${ob_dir}/autostart" || grep -q "set -euo pipefail" "${ob_dir}/autostart"; then
+      cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
+      chmod 0755 "${ob_dir}/autostart"
+    fi
+  fi
+
+  if [[ -f "${ob_dir}/menu.xml" && ! -L "${ob_dir}/menu.xml" ]] && grep -q "/scripts/" "${ob_dir}/menu.xml"; then
+    cp /etc/xdg/openbox/menu.xml "${ob_dir}/menu.xml"
+    chmod 0644 "${ob_dir}/menu.xml"
+  fi
+
+  if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
+    sed -i \
+      -e '/<dock>/,/<\/dock>/s/<position>[^<]*<\/position>/<position>TopLeft<\/position>/' \
+      -e '/<dock>/,/<\/dock>/s/<noStrut>no<\/noStrut>/<noStrut>yes<\/noStrut>/' \
+      "${rc}"
+
+    if ! grep -Eq '<application[^>]*class="wechat"[^>]*type="utility"' "${rc}"; then
+      if grep -q '<application class="wechat">' "${rc}"; then
+        sed -i "0,/<application class=\"wechat\">/s|<application class=\"wechat\">|${search_rule}\n    <application class=\"wechat\">|" "${rc}"
+      elif grep -q '</applications>' "${rc}"; then
+        sed -i "0,/<\/applications>/s|</applications>|  ${search_rule}\n  </applications>|" "${rc}"
+      elif grep -q '</openbox_config>' "${rc}"; then
+        sed -i "0,/<\/openbox_config>/s|</openbox_config>|  <applications>\n    ${search_rule}\n  </applications>\n</openbox_config>|" "${rc}"
+      fi
+    fi
+  fi
+}
+
+select_wechat_icon() {
+  if [[ -n "${SELKIES_UI_ICON:-}" ]]; then
+    return 0
+  fi
+  for candidate in \
+    /usr/share/icons/hicolor/512x512/apps/wechat.png \
+    /usr/share/icons/hicolor/256x256/apps/wechat.png \
+    /usr/share/icons/hicolor/128x128/apps/wechat.png; do
+    if [[ -r "${candidate}" ]]; then
+      export SELKIES_UI_ICON="${candidate}"
+      return 0
+    fi
+  done
+}
+
+if (( EUID == 0 )); then
+  uid="${PUID:-1000}"
+  gid="${PGID:-1000}"
+  [[ "${uid}" =~ ^[1-9][0-9]*$ && "${gid}" =~ ^[1-9][0-9]*$ ]] || fail "PUID and PGID must be positive integers."
+
+  image_uid="$(id -u ubuntu)"
+  image_gid="$(id -g ubuntu)"
+  if [[ "${image_uid}" != "${uid}" || "${image_gid}" != "${gid}" ]]; then
+    if [[ "${image_uid}" != "${uid}" ]] && getent passwd "${uid}" >/dev/null; then
+      fail "UID ${uid} is already assigned to another user in the container."
+    fi
+    if ! getent group "${gid}" >/dev/null; then
+      groupadd -g "${gid}" "wechat-gid-${gid}"
+    fi
+    usermod -d /nonexistent ubuntu
+    usermod -u "${uid}" -g "${gid}" ubuntu
+    usermod -d /config ubuntu
+    chown -R "${uid}:${gid}" /etc/service
+  fi
+
+  session_groups="$(id -G ubuntu)"
+  for extra_gid in $(id -G); do
+    if [[ "${extra_gid}" != "0" && " ${session_groups} " != *" ${extra_gid} "* ]]; then
+      session_groups+=" ${extra_gid}"
+    fi
+  done
+  for device in /dev/dri/card* /dev/dri/renderD*; do
+    [[ -c "${device}" ]] || continue
+    device_gid="$(stat -c %g "${device}")"
+    if [[ "${device_gid}" != "0" && " ${session_groups} " != *" ${device_gid} "* ]]; then
+      session_groups+=" ${device_gid}"
+    fi
+  done
+
+  cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
+  mkdir -p /config "${cache_dir}" /var/lib/wechat-selkies
+  /usr/local/bin/wechat-supervisor bootstrap
+  select_wechat_icon
+  chown -R "${uid}:${gid}" "${cache_dir}"
+
+  session_cmd=(setpriv --reuid="${uid}" --regid="${gid}" --groups="${session_groups// /,}")
+  if ! "${session_cmd[@]}" sh -c 'test -w /config && test -x /config'; then
+    chown "${uid}:${gid}" /config || fail "Cannot make /config writable for ${uid}:${gid}."
+  fi
+
+  if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]] && ! "${session_cmd[@]}" test -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}"; then
+    fail "Session user ${uid}:${gid} cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
+  fi
+
+  if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
+    if [[ -z "${SELKIES_HTTPS_KEY:-}" ]] && ! "${session_cmd[@]}" test -r /config/ssl/cert.key; then
+      fail "Session user ${uid}:${gid} cannot read /config/ssl/cert.key."
+    fi
+    export SELKIES_HTTPS_CERT="${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}"
+    export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
+  fi
+
+  runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
+  mkdir -p "${runtime_dir}"
+  chown "${uid}:${gid}" "${runtime_dir}"
+  chmod 0700 "${runtime_dir}"
+
+  "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"
+
+  exec "${session_cmd[@]}" /etc/container-entrypoint.sh "$@"
+fi
+
+if [[ ! -x /usr/bin/wechat ]]; then
+  fail "Running non-root without a pre-installed /usr/bin/wechat. Start as root for first-boot bootstrap or build with INSTALL_WECHAT_AT_BUILD=true."
+fi
+
+select_wechat_icon
+if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
+  export SELKIES_HTTPS_CERT="${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}"
+  export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
+fi
+migrate_openbox_config
+exec /etc/container-entrypoint.sh "$@"

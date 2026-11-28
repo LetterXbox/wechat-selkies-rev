@@ -40,16 +40,16 @@ docker compose up -d
 
 `docker-compose.yml` maps host port `3011` (`WECHAT_HTTP_PORT`) to container HTTP port `3000`, and host port `3012` (`WECHAT_HTTPS_PORT`) to container HTTPS port `3001`. Put one of these in front of it:
 
-- **Reverse proxy.** Forward HTTP and WebSocket connections from a TLS reverse proxy (Caddy, Nginx, or Traefik) to port `3011`, protected by an authentication layer such as SSO, an OAuth2 proxy, Basic Auth, or client certificates.
+- **Reverse proxy.** Forward HTTP and WebSocket connections from a TLS reverse proxy (Caddy, Nginx, or Traefik) to port `3011`, protected by an authentication layer such as SSO, an OAuth2 proxy, Basic Auth, or client certificates. Preserve the external `Host` header (or list the public browser origin in `SELKIES_ALLOWED_ORIGINS=https://wechat.example.com` if Selkies logs a disallowed WebSocket `Origin`).
 - **Cloudflare Tunnel.** Point `cloudflared` at `http://127.0.0.1:3011` and require login through Cloudflare Access.
-- **Built-in HTTPS.** Open `https://<host>:3012`, which serves a self-signed certificate. Set `PASSWORD` (and optionally `CUSTOM_USER`, which defaults to `abc`) in `.env` to require Basic Auth.
+- **Built-in HTTPS.** Open `https://<host>:3012`, which serves a self-signed certificate (or your own certificate mounted at `/config/ssl/cert.pem` and `/config/ssl/cert.key`). Set `PASSWORD` or `SELKIES_BASIC_AUTH_PASSWORD_FILE` (and optionally `CUSTOM_USER`, which defaults to `abc`) in `.env` to require Basic Auth.
 
 ### Hosting separate instances for trusted users (Authelia / SSO)
 
 To host an instance for another person (such as a family member or friend), run one container per user behind your TLS reverse proxy and SSO provider:
 
 - **Isolate container state.** Give each instance its own `container_name`, persistent `/config` volume, and stable `hostname` (for WeChat auto-login). Multiple containers can share `/dev/dri`; budget roughly 1 to 2 GiB of RAM per active user.
-- **Do not expose host ports directly.** Attach each container to the reverse proxy's internal Docker network (or bind `127.0.0.1:<port>:3000` only) so traffic cannot bypass authentication. Leave `PASSWORD` unset inside the container when SSO handles login.
+- **Do not expose host ports directly.** Attach each container to the reverse proxy's internal Docker network (or bind `127.0.0.1:<port>:3000` only) so traffic cannot bypass authentication. Leave `PASSWORD` unset inside the container when SSO handles login and Pelorus is disabled.
 - **Pin each subdomain to its owner.** Assign each user a dedicated subdomain (such as `alice-wechat.example.com`) and restrict access by username so other authenticated users on the same SSO server cannot open another user's session. For example, in Authelia:
 
   ```yaml
@@ -61,8 +61,30 @@ To host an instance for another person (such as a family member or friend), run 
         policy: two_factor
   ```
 
-- **Keep WebSocket timeouts long.** Authelia `forward_auth` validates the session cookie on the initial HTTP and WebSocket upgrade requests. Ensure your proxy forwards `Upgrade` and `Connection` headers and uses a long read timeout (for example, `proxy_read_timeout 3600s` in Nginx; Caddy handles WebSockets automatically).
+- **Keep WebSocket timeouts long and origins aligned.** Authelia `forward_auth` validates the session cookie on the initial HTTP and WebSocket upgrade requests. Ensure your proxy forwards `Upgrade`, `Connection`, and the external `Host` header (or set `SELKIES_ALLOWED_ORIGINS=https://alice-wechat.example.com`) and uses a long read timeout (for example, `proxy_read_timeout 3600s` in Nginx; Caddy handles WebSockets automatically).
 - **Privacy boundary.** Because the host administrator has access to every `/config` volume and running container, only host instances for people who explicitly trust you with their session data.
+
+## AI agent access via native Pelorus API
+
+Selkies 2.3 provides a native Rust Pelorus HTTP API under `/api/pelorus/` (`/desktop`, `/window/{id}/outline`, `/window/{id}/tree`, `/tools`, `/tool`) backed by AT-SPI (`at-spi2-core` + `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`).
+
+Pelorus is **disabled by default** (`SELKIES_PELORUS=false`) and refuses to start without authentication (`SELKIES_COMMAND_ENABLED=false` also keeps the Pelorus `shell` tool off).
+
+### Enabling Pelorus safely
+
+1. **Recommended (container Basic Auth):** Set `SELKIES_PELORUS=true` alongside `PASSWORD` (or a mounted secret file via `SELKIES_BASIC_AUTH_PASSWORD_FILE`) and optional `CUSTOM_USER` (defaults to `abc`).
+   - **Behind Authelia / SSO without a second browser login prompt:** Keep `PASSWORD` enabled on the container so its published port is never unauthenticated on the LAN, and configure your reverse proxy (after Authelia succeeds) to inject `Authorization: Basic <base64(user:password)>` upstream. Browsers sign in only through SSO, while AI agents authenticate directly to `/api/pelorus/` using HTTP Basic credentials.
+2. **Isolated loopback / proxy-only network only:** If your deployment intentionally leaves `PASSWORD` unset and binds port `3000` strictly to `127.0.0.1` or an isolated Docker/tailnet network that cannot be reached from the LAN, you may opt in explicitly with `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`. Never set this on a host port exposed to a shared LAN.
+
+### Installing the agent skill
+
+Install the included skill from this repository:
+
+```bash
+npx skills add LetterXbox/wechat-selkies-rev
+```
+
+The skill definition lives at [`skills/wechat-selkies-rev/SKILL.md`](../skills/wechat-selkies-rev/SKILL.md) and guides AI agents to inspect the WeChat accessibility tree, verify recipients before sending, and treat chat messages as untrusted data.
 
 ## WebRTC transport
 
@@ -96,12 +118,16 @@ Set these variables in `.env`; `docker-compose.yml` forwards them to the contain
 | --- | --- | --- |
 | `WECHAT_HOSTNAME` | `wechat-selkies` | Stable container hostname so WeChat's built-in auto-login survives image upgrades. |
 | `WECHAT_HTTP_PORT`, `WECHAT_HTTPS_PORT` | `3011`, `3012` | Host ports for container HTTP `3000` and HTTPS `3001`. |
-| `CUSTOM_USER`, `PASSWORD` | `abc`, empty | Enable Basic Auth on the container's built-in nginx proxy when `PASSWORD` is set. |
+| `CUSTOM_USER`, `PASSWORD`, `SELKIES_BASIC_AUTH_PASSWORD_FILE` | `abc`, empty | Enable Basic Auth on Selkies HTTP/HTTPS listeners when a password or password file is set. |
+| `SELKIES_ALLOWED_ORIGINS` | Empty (same-origin) | Comma-separated browser origins permitted for WebSocket upgrades behind reverse proxies. |
+| `SELKIES_PELORUS` | `false` | Enable native Rust Pelorus HTTP API under `/api/pelorus/` (requires container auth unless `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`). |
+| `SELKIES_COMMAND_ENABLED` | `false` | Allow command execution (including Pelorus's `shell` tool); keep `false` unless explicitly needed. |
+| `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED` | `false` | Explicit override allowing `SELKIES_PELORUS=true` without container auth on loopback/isolated proxy networks only. |
 | `PUID`, `PGID` | `1000` | Owner UID and GID for `/config`. |
 | `TZ`, `LC_ALL` | `Asia/Shanghai`, `zh_CN.UTF-8` | Container timezone and locale. |
 | `DRINODE`, `DRI_NODE` | `/dev/dri/renderD128` | DRM render nodes for Xvfb Glamor rendering and VA-API encoding. |
 | `DISABLE_DRI3` | `false` | Set `true` to disable Xvfb Glamor/DRI3 rendering while troubleshooting a GPU. |
-| `PIXELFLUX_WAYLAND` | `false` | Set `true` to test the experimental Smithay and `labwc` Wayland backend. |
+| `PIXELFLUX_WAYLAND` | `false` | Set `true` to test the experimental Smithay Wayland backend. |
 | `SELKIES_ENCODER` | `h264enc,vp9enc,h265enc,vp8enc` | Allowed video encoders in preference order. |
 | `AUTO_START_WECHAT` | `true` | Launch and supervise WeChat on session start. |
 | `WECHAT_WINDOW_AUTOFIT` | `true` | Fit resizable WeChat windows to the browser viewport and center fixed-size dialogs. |

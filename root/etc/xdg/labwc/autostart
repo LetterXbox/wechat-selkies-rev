@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 export QT_QPA_PLATFORM="xcb"
 exec /usr/local/bin/wechat-supervisor run

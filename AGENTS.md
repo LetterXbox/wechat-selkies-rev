@@ -9,7 +9,7 @@ Clean-room, **WeChat-only**, **Selkies 2.2+-only** containerized WeChat desktop 
 
 ## Core Scope & Guardrails
 
-- **WeChat-only & Selkies-only:** Do not add QQ, PCManFM, KasmVNC, or multi-app desktop bloat. Keep DinD (`START_DOCKER=false`), gamepads (`NO_GAMEPAD=true`), and unused printing daemons off by default.
+- **WeChat-only & Selkies-only:** Do not add QQ, PCManFM, KasmVNC, or multi-app desktop bloat. Keep desktop shell (`SELKIES_DESKTOP=false`), gamepads (`SELKIES_GAMEPAD_ENABLED=false`), printing (`SELKIES_PRINTING_ENABLED=false`), Pelorus (`SELKIES_PELORUS=false`), and shell commands (`SELKIES_COMMAND_ENABLED=false`) off by default.
 - **ToS-safe (no Tencent redistribution):** Never commit or publish Tencent's `WeChatLinux_*.deb` binary, extracted binaries, or icons into Git or public container images. Fetch the official `.deb` directly from `https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_<arch>.deb` at first-boot runtime (cached in `/config/.wechat-cache/`) or during opt-in local-only builds (`INSTALL_WECHAT_AT_BUILD=true`), with strict SHA-256 verification against [`versions/wechat.json`](versions/wechat.json).
 - **No WeChat automation or hooking:** Never inject hooks into WeChat, scrape its databases, or automate UI clicks (no scripted auto-login clicking). X11 window management is strictly passive geometry fitting (`WM_NORMAL_HINTS`-aware).
 - **Clean-room implementation:** Build all scripts, supervisor code, and documentation cleanly from scratch.
