@@ -111,8 +111,10 @@ if is_true "${DISABLE_DRI3:-false}"; then
 fi
 
 if is_true "${NO_GAMEPAD:-false}"; then
-  export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-false}"
+  export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-false|locked}"
   export SELKIES_GAMEPAD_ON_START="${SELKIES_GAMEPAD_ON_START:-false}"
+  export SELKIES_UI_SIDEBAR_SHOW_GAMEPADS="${SELKIES_UI_SIDEBAR_SHOW_GAMEPADS:-false}"
+  export SELKIES_UI_SIDEBAR_SHOW_GAMING_MODE="${SELKIES_UI_SIDEBAR_SHOW_GAMING_MODE:-false}"
 fi
 
 prepare_secure_dir() {
@@ -263,7 +265,10 @@ migrate_openbox_config() {
 
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
     /usr/bin/python3 -I -S - "${rc}" <<'PY'
+import codecs
+import copy
 import os
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -272,10 +277,56 @@ import xml.parsers.expat as expat
 rc_path = sys.argv[1]
 try:
     raw_bytes = open(rc_path, "rb").read()
+except OSError as exc:
+    print(f"[wechat-entrypoint] Warning: could not read {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+
+def normalize_to_utf8(data: bytes) -> bytes:
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        text = data.decode("utf-32")
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = data.decode("utf-16")
+    elif data.startswith(codecs.BOM_UTF8):
+        text = data[len(codecs.BOM_UTF8) :].decode("utf-8")
+    elif data.startswith(b"\x00\x00\x00\x3c") or (len(data) >= 4 and data[:3] == b"\x00\x00\x00" and data[3:4] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-32-be")
+    elif data.startswith(b"\x3c\x00\x00\x00") or (len(data) >= 4 and data[1:4] == b"\x00\x00\x00" and data[:1] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-32-le")
+    elif data.startswith(b"\x00\x3c") or (len(data) >= 2 and data[0] == 0 and data[1:2] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-16-be")
+    elif data.startswith(b"\x3c\x00") or (len(data) >= 2 and data[1] == 0 and data[:1] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-16-le")
+    else:
+        decl = re.match(
+            rb'^(<\?xml[ \t\r\n]+[^>]*?[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*)(["\'])([^"\']+)\2',
+            data,
+            flags=re.IGNORECASE,
+        )
+        if decl:
+            declared = decl.group(3).decode("ascii", errors="ignore").strip()
+            canonical = codecs.lookup(declared).name
+            if canonical == "utf-8":
+                return data
+            text = data.decode(declared)
+        else:
+            return data
+    text = re.sub(
+        r'^(<\?xml[ \t\r\n]+[^>]*?[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*)(["\'])([^"\']+)\2',
+        r'\1\2UTF-8\2',
+        text,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    return text.encode("utf-8")
+
+
+try:
+    work_bytes = normalize_to_utf8(raw_bytes)
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-    root = ET.fromstring(raw_bytes, parser=parser)
+    root = ET.fromstring(work_bytes, parser=parser)
     tree = ET.ElementTree(root)
-except (OSError, ET.ParseError) as exc:
+except (LookupError, UnicodeDecodeError, ET.ParseError) as exc:
     print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
     sys.exit(0)
 
@@ -289,56 +340,224 @@ def qname(local: str) -> str:
     return f"{{{ns}}}{local}" if ns else local
 
 
+def local_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if tag.startswith("{"):
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def tag_eq(el: ET.Element, name: str) -> bool:
+    return local_name(el.tag).lower() == name.lower()
+
+
+def get_attr_ci(el: ET.Element, name: str):
+    target = name.lower()
+    for key, val in el.attrib.items():
+        if local_name(key).lower() == target:
+            return val
+    return None
+
+
+def find_child_ci(el: ET.Element, name: str):
+    for child in el:
+        if tag_eq(child, name):
+            return child
+    return None
+
+
+def find_all_ci(el: ET.Element, name: str) -> list[ET.Element]:
+    return [child for child in el if tag_eq(child, name)]
+
+
+def glob_match(pattern: str, value: str) -> bool:
+    p = pattern.lower()
+    v = value.lower()
+    pi = vi = 0
+    star_p = star_v = -1
+    while vi < len(v):
+        if pi < len(p) and (p[pi] == "?" or p[pi] == v[vi]):
+            pi += 1
+            vi += 1
+        elif pi < len(p) and p[pi] == "*":
+            star_p = pi
+            star_v = vi
+            pi += 1
+        elif star_p != -1:
+            pi = star_p + 1
+            star_v += 1
+            vi = star_v
+        else:
+            return False
+    while pi < len(p) and p[pi] == "*":
+        pi += 1
+    return pi == len(p)
+
+
+def is_rule_element(el: ET.Element) -> bool:
+    return tag_eq(el, "application") or tag_eq(el, "windowRule")
+
+
+def rule_matches(el: ET.Element, instance: str, cls: str, title: str, wtype: str) -> bool:
+    if not is_rule_element(el):
+        return False
+    for attr, val in (("name", instance), ("class", cls), ("title", title)):
+        pat = get_attr_ci(el, attr)
+        if pat is not None and not glob_match(pat, val):
+            return False
+    t = get_attr_ci(el, "type")
+    if t is not None and t.lower() != wtype.lower():
+        return False
+    return True
+
+
+def is_all_stars(pat) -> bool:
+    return pat is None or (len(pat) > 0 and all(ch == "*" for ch in pat))
+
+
+def is_catchall_rule(el: ET.Element) -> bool:
+    if not is_rule_element(el) or get_attr_ci(el, "type") is not None:
+        return False
+    return all(is_all_stars(get_attr_ci(el, k)) for k in ("class", "name", "title"))
+
+
+def is_generic_utility_rule(el: ET.Element) -> bool:
+    return (
+        is_rule_element(el)
+        and (get_attr_ci(el, "type") or "").lower() == "utility"
+        and all(is_all_stars(get_attr_ci(el, k)) for k in ("class", "name", "title"))
+    )
+
+
+def has_no_setting(el: ET.Element, tag: str) -> bool:
+    child = find_child_ci(el, tag)
+    return child is not None and (child.text or "").strip().lower() in ("no", "false", "0")
+
+
+def first_matching_rule(
+    apps: ET.Element | None,
+    win_rules: ET.Element | None,
+    instance: str,
+    cls: str,
+    title: str,
+    wtype: str,
+):
+    if apps is not None:
+        for idx, el in enumerate(apps):
+            if tag_eq(el, "application") and rule_matches(el, instance, cls, title, wtype):
+                return apps, idx, el
+    if win_rules is not None:
+        for idx, el in enumerate(win_rules):
+            if tag_eq(el, "windowRule") and rule_matches(el, instance, cls, title, wtype):
+                return win_rules, idx, el
+    return None, None, None
+
+
 changed = False
 
-dock = root.find(qname("dock"))
+dock = find_child_ci(root, "dock")
 if dock is not None:
-    pos = dock.find(qname("position"))
+    pos = find_child_ci(dock, "position")
     if pos is not None and (pos.text or "").strip() != "TopLeft":
         pos.text = "TopLeft"
         changed = True
-    no_strut = dock.find(qname("noStrut"))
+    no_strut = find_child_ci(dock, "noStrut")
     if no_strut is not None and (no_strut.text or "").strip().lower() == "no":
         no_strut.text = "yes"
         changed = True
 
-# selkies-wm reads only the first <applications> block; merge any legacy extra blocks into it.
-app_blocks = root.findall(qname("applications"))
-if app_blocks:
-    first_apps = app_blocks[0]
-    if len(app_blocks) > 1:
-        for extra in app_blocks[1:]:
-            for child in list(extra):
-                first_apps.append(child)
-            root.remove(extra)
-        changed = True
-else:
-    first_apps = ET.SubElement(root, qname("applications"))
+# selkies-wm reads only the first <applications> block (followed by the first <windowRules> block).
+app_blocks = find_all_ci(root, "applications")
+first_apps = app_blocks[0] if app_blocks else None
+if len(app_blocks) > 1:
+    for extra in app_blocks[1:]:
+        for child in list(extra):
+            first_apps.append(child)
+        root.remove(extra)
     changed = True
 
-has_popup_rule = any(
-    el.tag == qname("application")
-    and el.get("class") == "wechat"
-    and el.get("type") == "utility"
-    for el in first_apps
+first_win_rules = find_child_ci(root, "windowRules")
+
+
+def insert_scoped_rule(
+    container: ET.Element | None,
+    idx: int | None,
+    winner: ET.Element | None,
+    attrs: dict[str, str],
+    overrides: list[tuple[str, str]],
+) -> None:
+    global first_apps
+    if container is not None:
+        target = container
+    elif first_win_rules is not None:
+        target = first_win_rules
+    else:
+        if first_apps is None:
+            first_apps = ET.SubElement(root, qname("applications"))
+        target = first_apps
+    tag = qname("windowRule") if target is first_win_rules else qname("application")
+    rule = ET.Element(tag, attrs)
+    override_names = {name.lower() for name, _ in overrides}
+    if winner is not None:
+        for child in winner:
+            if local_name(child.tag).lower() not in override_names:
+                rule.append(copy.deepcopy(child))
+    for name, value in overrides:
+        sub = ET.SubElement(rule, qname(name))
+        sub.text = value
+    target.insert(idx if idx is not None else len(target), rule)
+
+
+# selkies-wm evaluates rules first-match-wins across <applications> then <windowRules>;
+# insert narrowly scoped rules ahead of any winning catch-all without reordering operator rules.
+tray_box, tray_idx, tray_winner = first_matching_rule(
+    first_apps, first_win_rules, "stalonetray", "stalonetray", "stalonetray", "dock"
 )
-
-if not has_popup_rule:
-    popup = ET.Element(
-        qname("application"),
-        {"class": "wechat", "type": "utility", "title": "wechat"},
+if tray_winner is None or is_catchall_rule(tray_winner):
+    insert_scoped_rule(
+        tray_box,
+        tray_idx,
+        tray_winner,
+        {"class": "stalonetray", "type": "dock"},
+        [("maximized", "no")],
     )
-    focus = ET.SubElement(popup, qname("focus"))
-    focus.text = "no"
-    maximized = ET.SubElement(popup, qname("maximized"))
-    maximized.text = "no"
+    changed = True
 
-    insert_idx = len(first_apps)
-    for idx, el in enumerate(first_apps):
-        if el.tag == qname("application") and el.get("class") in ("wechat", "*"):
-            insert_idx = idx
-            break
-    first_apps.insert(insert_idx, popup)
+wechat_box, wechat_idx, wechat_winner = first_matching_rule(
+    first_apps, first_win_rules, "wechat", "wechat", "Weixin", "normal"
+)
+if wechat_winner is not None and is_catchall_rule(wechat_winner):
+    insert_scoped_rule(
+        wechat_box,
+        wechat_idx,
+        wechat_winner,
+        {"class": "wechat"},
+        [("maximized", "no")],
+    )
+    changed = True
+
+popup_box, popup_idx, popup_winner = first_matching_rule(
+    first_apps, first_win_rules, "wechat", "wechat", "wechat", "utility"
+)
+popup_ok = popup_winner is not None and (
+    (
+        has_no_setting(popup_winner, "focus")
+        and has_no_setting(popup_winner, "maximized")
+    )
+    or (
+        (get_attr_ci(popup_winner, "type") or "").lower() == "utility"
+        and not is_generic_utility_rule(popup_winner)
+    )
+)
+if not popup_ok:
+    insert_scoped_rule(
+        popup_box,
+        popup_idx,
+        popup_winner,
+        {"class": "wechat", "type": "utility", "title": "wechat"},
+        [("focus", "no"), ("maximized", "no")],
+    )
     changed = True
 
 if not changed:
@@ -363,8 +582,8 @@ def on_end(_name):
     depth -= 1
     if depth == 0:
         end_pos = ep.CurrentByteIndex
-        if raw_bytes[end_pos : end_pos + 2] == b"</":
-            gt = raw_bytes.find(b">", end_pos)
+        if work_bytes[end_pos : end_pos + 2] == b"</":
+            gt = work_bytes.find(b">", end_pos)
             if gt != -1:
                 root_end_after = gt + 1
         else:
@@ -374,13 +593,13 @@ def on_end(_name):
 ep.StartElementHandler = on_start
 ep.EndElementHandler = on_end
 try:
-    ep.Parse(raw_bytes, True)
+    ep.Parse(work_bytes, True)
 except expat.ExpatError as exc:
     print(f"[wechat-entrypoint] Warning: could not locate XML boundaries in {rc_path}: {exc}", file=sys.stderr)
     sys.exit(0)
 
-prolog = raw_bytes[:root_start] if root_start is not None else b'<?xml version="1.0" encoding="UTF-8"?>\n'
-epilog = raw_bytes[root_end_after:] if root_end_after is not None else b"\n"
+prolog = work_bytes[:root_start] if root_start is not None else b'<?xml version="1.0" encoding="UTF-8"?>\n'
+epilog = work_bytes[root_end_after:] if root_end_after is not None else b"\n"
 if not epilog.endswith(b"\n"):
     epilog += b"\n"
 

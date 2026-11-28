@@ -11,16 +11,16 @@ All API paths below are relative to `<base-url>/api/pelorus/`.
 
 ## 1. Inspect the desktop and WeChat window
 
-1. Call `GET desktop` to list open windows. Locate the WeChat window by `app_id` and `title` and take its numeric `id` from the current response.
+1. Call `GET desktop` to list open windows (each window includes its numeric `id`, `app_id`, `title`, and `rect: [x, y, width, height]`). Locate the WeChat window by `app_id` and `title` and take its numeric `id` from the current response.
    - If `"wm": false` is returned, Selkies's built-in window manager (`SELKIES_WM=true`) is not active and Pelorus cannot locate or drive windows.
-   - If the window is still on the QR-code or phone-confirmation screen, stop and ask the user to finish signing in through the browser UI.
-2. Call `GET window/{id}/outline` for a compact text summary with clickable screen pixel points, or `GET window/{id}/tree` for the full AT-SPI accessibility tree (`id`, `title`, `rect`, and nested nodes with `name`, `role`, `states`, and screen-pixel `bounds`). Prefer accessibility inspection over screenshots.
+   - If the window is on a login gate — including the QR-code screen, the returning-user "Enter Weixin" quick-login screen, or the phone-confirmation screen — stop and ask the user to finish signing in through the browser UI.
+2. Call `GET window/{id}/outline` for a compact text summary with clickable screen pixel points (coordinates only, no `[e...]` refs), or `GET window/{id}/tree` for the full AT-SPI accessibility tree (`id`, `title`, `rect` object, and nested nodes with `name`, `role`, `states`, and screen-pixel `bounds` objects). Prefer accessibility inspection over screenshots.
 3. Call `GET tools` to inspect the exact tool schemas enabled on this container (`SELKIES_COMMAND_ENABLED` is `false` by default, so shell execution is disabled unless explicitly opted in).
 
 ## 2. Drive controls reliably
 
-1. Call `POST tool` with `Content-Type: application/json`. Always inspect both HTTP status and the JSON response's `failed` and `text` fields (an HTTP `200` response can still report `"failed": true`).
-2. Before clicking or typing into a window, call `look` to bring it to the foreground and get fresh `[e...]` element references:
+1. Call `POST tool` with `Content-Type: application/json`. Always inspect both HTTP status and the JSON response's `failed` and `text` fields (an HTTP `200` response still reports `"failed": true` on stale or invalid references).
+2. Before clicking or typing into a window, call `look` to bring it to the foreground, capture a fresh view (`image`), and obtain fresh `[e...]` element references:
    ```json
    {"name": "look", "arguments": {"window": 7}}
    ```
@@ -45,7 +45,7 @@ All API paths below are relative to `<base-url>/api/pelorus/`.
   - Only send a message when the user explicitly requests sending. Never send silently on your own initiative.
   - Before typing, confirm the active chat header matches the intended recipient and check whether the input box already holds an unsent draft; if another draft is present, ask the user before overwriting or clearing it.
 - **Type, send, and verify:**
-  - Focus the empty composer input and call `{"name": "type", "arguments": {"text": "..."}}`, then re-read the composer text to confirm the full string was entered accurately.
+  - Focus the empty composer input and call `{"name": "type", "arguments": {"text": "..."}}` (or pass `"ref"` to click and type in one step, plus `"replace": true` only when explicitly replacing existing text), then re-read the composer text to confirm the full string was entered accurately.
   - Trigger sending by clicking an enabled, visible Send button (or `{"name": "key", "arguments": {"keys": "Return"}}` only when you know this session uses Enter-to-send and the composer still has focus).
   - Re-read the tree immediately after sending to verify the new outgoing message appears at the bottom of the message list and the composer is empty.
   - If the UI did not change, re-read the tree before retrying. Only attempt an alternate send method if the exact draft is still in the composer, the recipient header is unchanged, and no new outgoing message was appended. If the state is ambiguous, stop and ask the user rather than risking a duplicate send.

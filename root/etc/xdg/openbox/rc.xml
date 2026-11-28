@@ -9,6 +9,9 @@
       <focus>no</focus>
       <maximized>no</maximized>
     </application>
+    <application type="dock">
+      <maximized>no</maximized>
+    </application>
     <application class="wechat">
       <maximized>no</maximized>
     </application>
