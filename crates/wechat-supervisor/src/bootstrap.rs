@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -120,6 +120,23 @@ impl PinnedDir {
         Some(out)
     }
 
+    fn verify_root_owned_unwritable(&self, label: &Path) -> Result<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to stat {}", label.display()));
+        }
+        if st.st_uid != 0 || (st.st_mode & 0o022) != 0 {
+            bail!(
+                "refusing untrusted state directory {} (uid={}, mode={:o})",
+                label.display(),
+                st.st_uid,
+                st.st_mode & 0o7777
+            );
+        }
+        Ok(())
+    }
+
     fn list_names(&self) -> Vec<String> {
         let dup_fd = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
@@ -173,11 +190,18 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
 
     fs::create_dir_all(&cfg.cache_dir)
         .with_context(|| format!("failed to create cache dir {}", cfg.cache_dir.display()))?;
-    fs::create_dir_all(&cfg.state_dir)
-        .with_context(|| format!("failed to create state dir {}", cfg.state_dir.display()))?;
+    if unsafe { libc::geteuid() } == 0 {
+        verify_trusted_root_dir(&cfg.state_dir)?;
+    } else {
+        fs::create_dir_all(&cfg.state_dir)
+            .with_context(|| format!("failed to create state dir {}", cfg.state_dir.display()))?;
+    }
 
     let cache_dir = PinnedDir::open(&cfg.cache_dir)?;
     let state_dir = PinnedDir::open(&cfg.state_dir)?;
+    if unsafe { libc::geteuid() } == 0 {
+        state_dir.verify_root_owned_unwritable(&cfg.state_dir)?;
+    }
 
     if let Err(err) = ensure_persistent_machine_id_in_dir(
         &cache_dir,
@@ -277,15 +301,67 @@ fn ensure_persistent_machine_id_in_dir(
         if read_valid_machine_id(target).as_deref() == Some(machine_id.as_str()) {
             continue;
         }
-        if let Some(parent) = target.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
+        let Some(parent) = target.parent() else {
+            continue;
+        };
+        let Some(target_name) = target.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !parent.exists() {
+            let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(target, &content);
+        if let Ok(target_dir) = PinnedDir::open(parent) {
+            let _ = target_dir.write_atomic_file(target_name, content.as_bytes(), 0o644);
+        }
     }
 
     Ok(machine_id)
+}
+
+fn verify_trusted_root_dir(path: &Path) -> Result<()> {
+    verify_trusted_dir_owner(path, 0)
+}
+
+fn verify_trusted_dir_owner(path: &Path, expected_uid: u32) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("state directory must be absolute: {}", path.display());
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => cur.push("/"),
+            Component::Normal(part) => cur.push(part),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!(
+                    "invalid path component in state directory: {}",
+                    path.display()
+                );
+            }
+        }
+        if !cur.exists() && fs::symlink_metadata(&cur).is_err() {
+            fs::create_dir(&cur)
+                .with_context(|| format!("failed to create state dir {}", cur.display()))?;
+            fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
+        }
+        let meta = fs::symlink_metadata(&cur)
+            .with_context(|| format!("failed to stat {}", cur.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            bail!(
+                "refusing non-directory or symlink in state path: {}",
+                cur.display()
+            );
+        }
+        if meta.uid() != expected_uid || (meta.mode() & 0o022) != 0 {
+            bail!(
+                "refusing untrusted state path component {} (uid={}, mode={:o})",
+                cur.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            );
+        }
+    }
+    Ok(())
 }
 
 fn read_valid_machine_id_from_dir(dir: &PinnedDir, name: &str) -> Option<String> {
@@ -326,8 +402,8 @@ fn generate_machine_id() -> Result<String> {
 }
 
 pub fn read_installed_version(state_dir: &Path) -> Option<String> {
-    fs::read_to_string(state_dir.join(INSTALLED_VERSION_MARKER))
-        .ok()
+    let dir = PinnedDir::open(state_dir).ok()?;
+    dir.read_regular_string(INSTALLED_VERSION_MARKER, 128)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -663,6 +739,17 @@ mod tests {
         let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         assert_eq!(read_installed_version(&dir).as_deref(), Some("4.1.13.29"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_untrusted_state_dir_paths() {
+        assert!(verify_trusted_dir_owner(Path::new("relative/path"), 0).is_err());
+        assert!(verify_trusted_dir_owner(Path::new("/var/lib/../tmp"), 0).is_err());
+
+        let dir = unique_temp_dir("untrusted");
+        assert!(verify_trusted_dir_owner(&dir, 0).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

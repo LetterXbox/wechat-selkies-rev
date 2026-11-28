@@ -92,9 +92,18 @@ jobs:
             test -x /usr/local/bin/wechat-entrypoint
             test -r /etc/xdg/openbox/rc.xml
           '
+          docker run --rm --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
+            set -eu
+            leaked="$(find / -xdev -user 1000 -not -path "/config" -not -path "/config/*" -not -path "/etc/service" -not -path "/etc/service/*" | head -n 20)"
+            if [ -n "${leaked}" ]; then
+              echo "Unexpected UID 1000 ownership outside /config and /etc/service:" >&2
+              echo "${leaked}" >&2
+              exit 1
+            fi
+          '
           docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
             set -eu
-            for p in / /root /usr /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/wechat-selkies /bin/bash; do
+            for p in / /root /usr /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/apt /var/lib/apt/lists /var/lib/dbus /var/lib/dpkg /var/lib/wechat-selkies /bin/bash; do
               if [ -w "${p}" ]; then
                 echo "Expected ${p} to be non-writable by UID 1000" >&2
                 exit 1

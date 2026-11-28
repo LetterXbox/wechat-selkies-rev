@@ -182,18 +182,14 @@ else:
         pass
 
 
-def rmtree_dirfd(dir_fd: int, name: str) -> None:
-    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    try:
-        for child in os.listdir(sub_fd):
-            cst = os.lstat(child, dir_fd=sub_fd)
-            if stat.S_ISDIR(cst.st_mode):
-                rmtree_dirfd(sub_fd, child)
-            else:
-                os.unlink(child, dir_fd=sub_fd)
-    finally:
-        os.close(sub_fd)
-    os.rmdir(name, dir_fd=dir_fd)
+def is_bootstrap_entry(name: str) -> bool:
+    return (
+        name == "machine-id"
+        or name.startswith(".machine-id.")
+        or (name.startswith("wechat-") and name.endswith(".deb"))
+        or (name.startswith(".wechat-") and name.endswith(".part"))
+        or (name.startswith("install-") and name.endswith(".deb"))
+    )
 
 
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -207,12 +203,12 @@ try:
     os.fchmod(fd, mode)
     if sanitize_files:
         for entry in os.listdir(fd):
+            if not is_bootstrap_entry(entry):
+                continue
             est = os.lstat(entry, dir_fd=fd)
             if stat.S_ISREG(est.st_mode):
                 os.chown(entry, uid, gid, dir_fd=fd, follow_symlinks=False)
-            elif stat.S_ISDIR(est.st_mode):
-                rmtree_dirfd(fd, entry)
-            else:
+            elif not stat.S_ISDIR(est.st_mode):
                 os.unlink(entry, dir_fd=fd)
 finally:
     os.close(fd)
@@ -391,6 +387,10 @@ if (( EUID == 0 )); then
 
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
   state_dir="${WECHAT_STATE_DIR:-/var/lib/wechat-selkies}"
+  norm_cache="$(/usr/bin/python3 -I -S -c 'import os,sys; print(os.path.normpath(sys.argv[1]))' "${cache_dir}")"
+  if [[ "${norm_cache}" == "/" || "${norm_cache}" == "/config" ]]; then
+    fail "WECHAT_CACHE_DIR must be a dedicated subdirectory, not ${norm_cache}."
+  fi
   mkdir -p /config
   prepare_secure_dir "${cache_dir}" 0 0 0700 true false
   prepare_secure_dir "${state_dir}" 0 0 0755 false true

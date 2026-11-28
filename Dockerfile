@@ -86,12 +86,13 @@ RUN selkies-privileged-files restore && \
     rm -f /usr/bin/sudo-root && \
     sed -i '/^ubuntu[[:space:]]/d' /etc/sudoers && \
     (gpasswd -d ubuntu sudo >/dev/null 2>&1 || true) && \
-    chown -h 0:0 / /usr /var /var/lib /var/cache /tmp && \
-    chmod 0755 / /usr /var /var/lib /var/cache && \
+    chown -h 0:0 / /tmp && \
+    chmod 0755 / && \
     chmod 1777 /tmp && \
-    chown -R -h 0:0 /root /bin /sbin /lib /usr /etc /var/lib/dpkg /var/cache/apt /opt && \
+    for d in /root /bin /sbin /lib /lib64 /usr /etc /var /opt /home /srv /media /mnt; do \
+      if [ -e "${d}" ]; then chown -R -h 0:0 "${d}"; fi; \
+    done && \
     chmod 0700 /root && \
-    if [ -d /lib64 ]; then chown -R -h 0:0 /lib64; fi && \
     mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies/staging /etc/xdg/openbox /etc/xdg/labwc && \
     chown -R 0:0 /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
     chmod 0755 /var/lib/wechat-selkies && \
