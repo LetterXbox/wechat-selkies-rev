@@ -13,9 +13,9 @@ fail() {
   exit 1
 }
 
-# Strip Unicode whitespace (superset of Rust str::trim(), including U+00A0 NBSP).
+# Strip Unicode whitespace via stdin so credentials never appear in process argv.
 trim_ws() {
-  /usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(sys.argv[1].strip())' "${1:-}"
+  printf '%s' "${1:-}" | /usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(sys.stdin.read().strip())'
 }
 
 setting_value() {
@@ -50,11 +50,14 @@ if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
   if [[ ! -f "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" || ! -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" ]]; then
     fail "Cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
   fi
-  pw_file_contents="$(tr -d '\r\n' < "${SELKIES_BASIC_AUTH_PASSWORD_FILE}")"
-  if [[ -z "$(trim_ws "${pw_file_contents}")" ]]; then
+  if ! /usr/bin/python3 -I -S -c '
+import sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    text = f.read().replace("\r", "").replace("\n", "")
+sys.exit(0 if text.strip() else 1)
+' "${SELKIES_BASIC_AUTH_PASSWORD_FILE}"; then
     fail "SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE}) is empty."
   fi
-  unset pw_file_contents
 fi
 
 if (( EUID == 0 )) && [[ -n "${TZ:-}" && -e "/usr/share/zoneinfo/${TZ}" ]]; then
@@ -267,7 +270,8 @@ import xml.etree.ElementTree as ET
 
 rc_path = sys.argv[1]
 try:
-    tree = ET.parse(rc_path)
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    tree = ET.parse(rc_path, parser=parser)
 except ET.ParseError as exc:
     print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
     sys.exit(0)
@@ -283,25 +287,32 @@ def qname(local: str) -> str:
     return f"{{{ns}}}{local}" if ns else local
 
 
+changed = False
+
 dock = root.find(qname("dock"))
 if dock is not None:
     pos = dock.find(qname("position"))
-    if pos is not None:
+    if pos is not None and (pos.text or "").strip() != "TopLeft":
         pos.text = "TopLeft"
+        changed = True
     no_strut = dock.find(qname("noStrut"))
     if no_strut is not None and (no_strut.text or "").strip().lower() == "no":
         no_strut.text = "yes"
+        changed = True
 
 # selkies-wm reads only the first <applications> block; merge any legacy extra blocks into it.
 app_blocks = root.findall(qname("applications"))
 if app_blocks:
     first_apps = app_blocks[0]
-    for extra in app_blocks[1:]:
-        for child in list(extra):
-            first_apps.append(child)
-        root.remove(extra)
+    if len(app_blocks) > 1:
+        for extra in app_blocks[1:]:
+            for child in list(extra):
+                first_apps.append(child)
+            root.remove(extra)
+        changed = True
 else:
     first_apps = ET.SubElement(root, qname("applications"))
+    changed = True
 
 has_popup_rule = any(
     el.tag == qname("application")
@@ -326,6 +337,10 @@ if not has_popup_rule:
             insert_idx = idx
             break
     first_apps.insert(insert_idx, popup)
+    changed = True
+
+if not changed:
+    sys.exit(0)
 
 ET.indent(tree, space="  ")
 parent = os.path.dirname(rc_path)

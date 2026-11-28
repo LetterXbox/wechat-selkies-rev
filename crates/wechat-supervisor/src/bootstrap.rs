@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -38,6 +38,76 @@ impl PinnedDir {
                 .with_context(|| format!("failed to open directory {}", path.display()));
         }
         Ok(Self { fd })
+    }
+
+    fn open_or_create_walk(path: &Path, leaf_mode: u32, require_root_owned: bool) -> Result<Self> {
+        if !path.is_absolute() {
+            bail!("directory path must be absolute: {}", path.display());
+        }
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(p) => parts.push(p),
+                Component::CurDir => continue,
+                Component::ParentDir | Component::Prefix(_) => {
+                    bail!("invalid path component in directory: {}", path.display());
+                }
+            }
+        }
+        let root_c = CString::new("/")?;
+        let root_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("failed to open /");
+        }
+        let mut cur = Self { fd: root_fd };
+        if require_root_owned {
+            cur.verify_root_owned_unwritable(Path::new("/"))?;
+        }
+        let last_idx = parts.len().saturating_sub(1);
+        for (idx, part) in parts.iter().enumerate() {
+            let c_part = CString::new(part.as_bytes())?;
+            let mode = if idx == last_idx { leaf_mode } else { 0o755 };
+            let rc = unsafe { libc::mkdirat(cur.fd, c_part.as_ptr(), mode) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to create component {} in {}",
+                            part.to_string_lossy(),
+                            path.display()
+                        )
+                    });
+                }
+            }
+            let next_fd = unsafe {
+                libc::openat(
+                    cur.fd,
+                    c_part.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "refusing symlink or non-directory component {} in {}",
+                        part.to_string_lossy(),
+                        path.display()
+                    )
+                });
+            }
+            cur = Self { fd: next_fd };
+            if require_root_owned {
+                cur.verify_root_owned_unwritable(path)?;
+            }
+        }
+        Ok(cur)
     }
 
     fn open_regular_read(&self, name: &str) -> Result<File> {
@@ -188,20 +258,9 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
         cfg.allow_unverified_latest,
     )?;
 
-    fs::create_dir_all(&cfg.cache_dir)
-        .with_context(|| format!("failed to create cache dir {}", cfg.cache_dir.display()))?;
-    if unsafe { libc::geteuid() } == 0 {
-        verify_trusted_root_dir(&cfg.state_dir)?;
-    } else {
-        fs::create_dir_all(&cfg.state_dir)
-            .with_context(|| format!("failed to create state dir {}", cfg.state_dir.display()))?;
-    }
-
-    let cache_dir = PinnedDir::open(&cfg.cache_dir)?;
-    let state_dir = PinnedDir::open(&cfg.state_dir)?;
-    if unsafe { libc::geteuid() } == 0 {
-        state_dir.verify_root_owned_unwritable(&cfg.state_dir)?;
-    }
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let cache_dir = PinnedDir::open_or_create_walk(&cfg.cache_dir, 0o700, false)?;
+    let state_dir = PinnedDir::open_or_create_walk(&cfg.state_dir, 0o755, is_root)?;
 
     if let Err(err) = ensure_persistent_machine_id_in_dir(
         &cache_dir,
@@ -332,52 +391,6 @@ fn ensure_persistent_machine_id_in_dir(
     Ok(machine_id)
 }
 
-fn verify_trusted_root_dir(path: &Path) -> Result<()> {
-    verify_trusted_dir_owner(path, 0)
-}
-
-fn verify_trusted_dir_owner(path: &Path, expected_uid: u32) -> Result<()> {
-    if !path.is_absolute() {
-        bail!("state directory must be absolute: {}", path.display());
-    }
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => cur.push("/"),
-            Component::Normal(part) => cur.push(part),
-            Component::CurDir => continue,
-            Component::ParentDir | Component::Prefix(_) => {
-                bail!(
-                    "invalid path component in state directory: {}",
-                    path.display()
-                );
-            }
-        }
-        if !cur.exists() && fs::symlink_metadata(&cur).is_err() {
-            fs::create_dir(&cur)
-                .with_context(|| format!("failed to create state dir {}", cur.display()))?;
-            fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
-        }
-        let meta = fs::symlink_metadata(&cur)
-            .with_context(|| format!("failed to stat {}", cur.display()))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            bail!(
-                "refusing non-directory or symlink in state path: {}",
-                cur.display()
-            );
-        }
-        if meta.uid() != expected_uid || (meta.mode() & 0o022) != 0 {
-            bail!(
-                "refusing untrusted state path component {} (uid={}, mode={:o})",
-                cur.display(),
-                meta.uid(),
-                meta.mode() & 0o7777
-            );
-        }
-    }
-    Ok(())
-}
-
 fn read_valid_machine_id_from_dir(dir: &PinnedDir, name: &str) -> Option<String> {
     let file = dir.open_regular_read(name).ok()?;
     parse_machine_id_from_file(file)
@@ -491,16 +504,7 @@ fn stage_reader_to_verified_deb(
     enforce_root_trust: bool,
 ) -> Result<(PathBuf, String)> {
     let staging_dir = state_dir.join("staging");
-    if enforce_root_trust {
-        verify_trusted_root_dir(&staging_dir)?;
-    } else if fs::symlink_metadata(&staging_dir).is_err() {
-        fs::create_dir_all(&staging_dir)
-            .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
-    }
-    let staging_pinned = PinnedDir::open(&staging_dir)?;
-    if enforce_root_trust {
-        staging_pinned.verify_root_owned_unwritable(&staging_dir)?;
-    }
+    let staging_pinned = PinnedDir::open_or_create_walk(&staging_dir, 0o700, enforce_root_trust)?;
     if unsafe { libc::fchmod(staging_pinned.fd, 0o700) } != 0 {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("failed to chmod {}", staging_dir.display()));
@@ -776,11 +780,17 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_state_dir_paths() {
-        assert!(verify_trusted_dir_owner(Path::new("relative/path"), 0).is_err());
-        assert!(verify_trusted_dir_owner(Path::new("/var/lib/../tmp"), 0).is_err());
+        assert!(PinnedDir::open_or_create_walk(Path::new("relative/path"), 0o755, true).is_err());
+        assert!(PinnedDir::open_or_create_walk(Path::new("/var/lib/../tmp"), 0o755, true).is_err());
 
         let dir = unique_temp_dir("untrusted");
-        assert!(verify_trusted_dir_owner(&dir, 0).is_err());
+        assert!(PinnedDir::open_or_create_walk(&dir, 0o755, true).is_err());
+
+        let real_sub = dir.join("real");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym_sub = dir.join("sym");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        assert!(PinnedDir::open_or_create_walk(&sym_sub.join("child"), 0o700, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
