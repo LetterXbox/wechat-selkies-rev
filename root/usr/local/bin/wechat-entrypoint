@@ -119,8 +119,9 @@ prepare_secure_dir() {
   local mode_oct="$4"
   local sanitize_files="${5:-false}"
   local require_root_ancestors="${6:-false}"
-  local reject_root_or_config="${7:-false}"
-  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" "${require_root_ancestors}" "${reject_root_or_config}" <<'PY'
+  local allow_unlink_leaf_symlink="${7:-false}"
+  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" "${require_root_ancestors}" "${allow_unlink_leaf_symlink}" <<'PY'
+import errno
 import os
 import stat
 import sys
@@ -131,71 +132,37 @@ gid = int(sys.argv[3])
 mode = int(sys.argv[4], 8)
 sanitize_files = sys.argv[5] == "true"
 require_root_ancestors = sys.argv[6] == "true"
-reject_root_or_config = sys.argv[7] == "true"
+allow_unlink_leaf_symlink = sys.argv[7] == "true"
 
 if not os.path.isabs(raw_path):
     sys.exit(f"path must be absolute: {raw_path}")
 if ".." in raw_path.split("/"):
     sys.exit(f"refusing parent-traversal component in path: {raw_path}")
 
-path = "/" + "/".join(p for p in raw_path.split("/") if p and p != ".")
+parts = [p for p in raw_path.split("/") if p and p != "."]
+if not parts:
+    sys.exit(f"refusing protected directory as target: {raw_path}")
 
-if reject_root_or_config:
-    if path in ("/", "/config"):
-        sys.exit(f"refusing protected directory as target: {raw_path}")
+path = "/" + "/".join(parts)
+PROTECTED_PATHS = ("/", "/config", "/tmp", "/etc", "/usr", "/var", "/root", "/bin", "/sbin", "/lib")
+if path in PROTECTED_PATHS:
+    sys.exit(f"refusing protected directory as target: {raw_path}")
 
-parent = os.path.dirname(path)
-if parent and parent != path:
-    if require_root_ancestors:
-        cur = "/"
-        parts = [p for p in parent.split("/") if p]
-        for part in parts + [None]:
-            st = os.lstat(cur)
-            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                sys.exit(f"refusing non-directory ancestor: {cur}")
-            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-                sys.exit(f"refusing non-root or writable ancestor: {cur}")
-            if part is not None:
-                nxt = os.path.join(cur, part)
-                if not os.path.lexists(nxt):
-                    os.mkdir(nxt, 0o755)
-                cur = nxt
-    else:
-        os.makedirs(parent, exist_ok=True)
-        if os.path.realpath(parent) != os.path.abspath(parent):
-            sys.exit(f"refusing symlinked parent directory: {parent}")
-
-if require_root_ancestors:
+protected_ids = set()
+for p in PROTECTED_PATHS:
     try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        os.mkdir(path, mode)
-    else:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            sys.exit(f"refusing non-directory state path: {path}")
-        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-            sys.exit(f"refusing untrusted existing state directory: {path}")
-elif reject_root_or_config:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        os.mkdir(path, mode)
-    else:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            sys.exit(f"refusing non-directory cache path without modifying it: {path}")
-else:
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            os.unlink(path)
-        elif not stat.S_ISDIR(st.st_mode):
-            sys.exit(f"refusing non-directory path without modifying it: {path}")
+        pst = os.stat(p)
+        protected_ids.add((pst.st_dev, pst.st_ino))
     except FileNotFoundError:
         pass
-    try:
-        os.mkdir(path, mode)
-    except FileExistsError:
-        pass
+
+
+def open_dir_nofollow(name: str, dir_fd: int) -> int:
+    return os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
 
 
 def is_bootstrap_entry(name: str) -> bool:
@@ -208,56 +175,87 @@ def is_bootstrap_entry(name: str) -> bool:
     )
 
 
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-fd = os.open(path, flags)
+# Walk every component strictly relative to pinned directory FDs (no pathname re-resolution).
+cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 try:
-    fst = os.fstat(fd)
-    if reject_root_or_config:
-        for protected in ("/", "/config"):
-            try:
-                pst = os.stat(protected)
-                if (fst.st_dev, fst.st_ino) == (pst.st_dev, pst.st_ino):
-                    sys.exit(f"refusing protected directory identity ({protected}): {raw_path}")
-            except FileNotFoundError:
-                pass
     if require_root_ancestors:
-        if fst.st_uid != 0 or (fst.st_mode & 0o022) != 0:
-            sys.exit(f"refusing untrusted state directory descriptor: {path}")
-    os.fchown(fd, uid, gid)
-    os.fchmod(fd, mode)
+        rst = os.fstat(cur_fd)
+        if rst.st_uid != 0 or (rst.st_mode & 0o022) != 0:
+            sys.exit("refusing untrusted root directory /")
+
+    for idx, part in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        try:
+            st = os.lstat(part, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.mkdir(part, mode if is_leaf else 0o755, dir_fd=cur_fd)
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                if is_leaf and allow_unlink_leaf_symlink and not require_root_ancestors:
+                    os.unlink(part, dir_fd=cur_fd)
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                else:
+                    sys.exit(f"refusing symlink component {part!r} in {raw_path}")
+            elif not stat.S_ISDIR(st.st_mode):
+                sys.exit(f"refusing non-directory component {part!r} in {raw_path}")
+            elif require_root_ancestors and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
+                sys.exit(f"refusing untrusted component {part!r} in {raw_path}")
+
+        next_fd = open_dir_nofollow(part, cur_fd)
+        os.close(cur_fd)
+        cur_fd = next_fd
+
+        fst = os.fstat(cur_fd)
+        if require_root_ancestors and (fst.st_uid != 0 or (fst.st_mode & 0o022) != 0):
+            sys.exit(f"refusing untrusted directory descriptor for {part!r} in {raw_path}")
+
+    fst = os.fstat(cur_fd)
+    if (fst.st_dev, fst.st_ino) in protected_ids:
+        sys.exit(f"refusing protected directory identity: {raw_path}")
+
+    os.fchown(cur_fd, uid, gid)
+    os.fchmod(cur_fd, mode)
     if sanitize_files:
-        for entry in os.listdir(fd):
+        for entry in os.listdir(cur_fd):
             if not is_bootstrap_entry(entry):
                 continue
-            est = os.lstat(entry, dir_fd=fd)
+            est = os.lstat(entry, dir_fd=cur_fd)
             if stat.S_ISREG(est.st_mode):
-                os.chown(entry, uid, gid, dir_fd=fd, follow_symlinks=False)
+                os.chown(entry, uid, gid, dir_fd=cur_fd, follow_symlinks=False)
             elif not stat.S_ISDIR(est.st_mode):
-                os.unlink(entry, dir_fd=fd)
+                os.unlink(entry, dir_fd=cur_fd)
 finally:
-    os.close(fd)
+    os.close(cur_fd)
 PY
 }
 
 migrate_openbox_config() {
   local ob_dir="/config/.config/openbox"
   local rc="${ob_dir}/rc.xml"
+  local legacy_autostart_sha="28f7897b80afbc297002e9b6bf8c726eb291b710c7b0763275383a69f78bb4c5"
+  local legacy_menu_sha="6b96c740469210f296701948d49a3b567e319f8b14ea627b843bb9f8fd675565"
 
   if [[ ! -d "${ob_dir}" ]]; then
     return 0
   fi
 
   if [[ -f "${ob_dir}/autostart" && ! -L "${ob_dir}/autostart" ]]; then
-    if { grep -Fq "exec /usr/local/bin/wechat-supervisor run" "${ob_dir}/autostart" && grep -Fq "set -euo pipefail" "${ob_dir}/autostart"; } \
-      || grep -Fq "/scripts/start.sh" "${ob_dir}/autostart"; then
+    local cur_autostart_sha cur_autostart_trimmed
+    cur_autostart_sha="$(sha256sum "${ob_dir}/autostart" | awk '{print $1}')"
+    cur_autostart_trimmed="$(/usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read().strip())' "${ob_dir}/autostart")"
+    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
       cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
       chmod 0755 "${ob_dir}/autostart"
     fi
   fi
 
-  if [[ -f "${ob_dir}/menu.xml" && ! -L "${ob_dir}/menu.xml" ]] && grep -q "/scripts/" "${ob_dir}/menu.xml"; then
-    cp /etc/xdg/openbox/menu.xml "${ob_dir}/menu.xml"
-    chmod 0644 "${ob_dir}/menu.xml"
+  if [[ -f "${ob_dir}/menu.xml" && ! -L "${ob_dir}/menu.xml" ]]; then
+    local cur_menu_sha
+    cur_menu_sha="$(sha256sum "${ob_dir}/menu.xml" | awk '{print $1}')"
+    if [[ "${cur_menu_sha}" == "${legacy_menu_sha}" ]]; then
+      cp /etc/xdg/openbox/menu.xml "${ob_dir}/menu.xml"
+      chmod 0644 "${ob_dir}/menu.xml"
+    fi
   fi
 
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
@@ -413,7 +411,7 @@ if (( EUID == 0 )); then
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
   state_dir="${WECHAT_STATE_DIR:-/var/lib/wechat-selkies}"
   mkdir -p /config
-  prepare_secure_dir "${cache_dir}" 0 0 0700 true false true
+  prepare_secure_dir "${cache_dir}" 0 0 0700 true false false
   prepare_secure_dir "${state_dir}" 0 0 0755 false true false
   prepare_secure_dir "${state_dir}/staging" 0 0 0700 true true false
   /usr/local/bin/wechat-supervisor bootstrap --cache-dir "${cache_dir}" --state-dir "${state_dir}"
@@ -439,7 +437,7 @@ if (( EUID == 0 )); then
   fi
 
   runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false false
+  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false false true
 
   export HOME="/config"
   "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"

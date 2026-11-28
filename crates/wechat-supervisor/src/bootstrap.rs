@@ -440,7 +440,12 @@ fn ensure_and_stage_deb(
     if let Some(expected) = pkg.expected_sha256.as_deref() {
         let cached_name = format!("wechat-{}-{}.deb", pkg.arch, &expected[..16]);
         if let Ok(mut cached_file) = cache_dir.open_regular_read(&cached_name) {
-            match stage_reader_to_verified_deb(&mut cached_file, state_dir, Some(expected)) {
+            match stage_reader_to_verified_deb(
+                &mut cached_file,
+                state_dir,
+                Some(expected),
+                unsafe { libc::geteuid() } == 0,
+            ) {
                 Ok((staged, actual)) => {
                     eprintln!("[wechat-bootstrap] Using verified cached package {cached_name}");
                     return Ok((staged, actual));
@@ -471,24 +476,29 @@ fn ensure_and_stage_deb(
     prune_old_cached_debs(cache_dir, &pkg.arch, &final_name);
 
     let mut verified_file = cache_dir.open_regular_read(&final_name)?;
-    stage_reader_to_verified_deb(&mut verified_file, state_dir, Some(&actual_sha256))
+    stage_reader_to_verified_deb(
+        &mut verified_file,
+        state_dir,
+        Some(&actual_sha256),
+        unsafe { libc::geteuid() } == 0,
+    )
 }
 
 fn stage_reader_to_verified_deb(
     src: &mut File,
     state_dir: &Path,
     expected_sha256: Option<&str>,
+    enforce_root_trust: bool,
 ) -> Result<(PathBuf, String)> {
     let staging_dir = state_dir.join("staging");
-    let is_root = unsafe { libc::geteuid() } == 0;
-    if is_root {
+    if enforce_root_trust {
         verify_trusted_root_dir(&staging_dir)?;
     } else if fs::symlink_metadata(&staging_dir).is_err() {
         fs::create_dir_all(&staging_dir)
             .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
     }
     let staging_pinned = PinnedDir::open(&staging_dir)?;
-    if is_root {
+    if enforce_root_trust {
         staging_pinned.verify_root_owned_unwritable(&staging_dir)?;
     }
     if unsafe { libc::fchmod(staging_pinned.fd, 0o700) } != 0 {
@@ -717,14 +727,14 @@ mod tests {
         let pinned = PinnedDir::open(&cache).unwrap();
         let mut reader = pinned.open_regular_read("cached.deb").unwrap();
         let (staged, actual) =
-            stage_reader_to_verified_deb(&mut reader, &state_dir, Some(&expected)).unwrap();
+            stage_reader_to_verified_deb(&mut reader, &state_dir, Some(&expected), false).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(staged.parent(), Some(state_dir.join("staging").as_path()));
         assert_eq!(fs::read(&staged).unwrap(), b"fake-deb-payload");
 
         let mut reader2 = pinned.open_regular_read("cached.deb").unwrap();
         let bad = "0".repeat(64);
-        assert!(stage_reader_to_verified_deb(&mut reader2, &state_dir, Some(&bad)).is_err());
+        assert!(stage_reader_to_verified_deb(&mut reader2, &state_dir, Some(&bad), false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
