@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd /
+
 fail() {
   echo "[wechat-entrypoint] Error: $*" >&2
   exit 1
 }
 
-# Match Rust str::trim() Unicode White_Space semantics (including U+00A0 NBSP).
+# Strip Unicode whitespace (superset of Rust str::trim(), including U+00A0 NBSP).
 trim_ws() {
-  python3 -c 'import sys; sys.stdout.write(sys.argv[1].strip())' "${1:-}"
+  /usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(sys.argv[1].strip())' "${1:-}"
 }
 
 setting_value() {
@@ -111,16 +113,18 @@ prepare_secure_dir() {
   local owner_uid="$2"
   local owner_gid="$3"
   local mode_oct="$4"
-  python3 - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" <<'PY'
-import errno
+  local sanitize_files="${5:-false}"
+  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" <<'PY'
 import os
+import shutil
 import stat
 import sys
 
-path = sys.argv[1]
+path = os.path.normpath(sys.argv[1])
 uid = int(sys.argv[2])
 gid = int(sys.argv[3])
 mode = int(sys.argv[4], 8)
+sanitize_files = sys.argv[5] == "true"
 
 if not os.path.isabs(path):
     sys.exit(f"path must be absolute: {path}")
@@ -148,13 +152,15 @@ fd = os.open(path, flags)
 try:
     os.fchown(fd, uid, gid)
     os.fchmod(fd, mode)
-    if uid == 0:
+    if sanitize_files:
         for entry in os.listdir(fd):
             est = os.lstat(entry, dir_fd=fd)
-            if stat.S_ISLNK(est.st_mode):
+            if stat.S_ISREG(est.st_mode):
+                os.chown(entry, uid, gid, dir_fd=fd, follow_symlinks=False)
+            elif stat.S_ISDIR(est.st_mode):
+                shutil.rmtree(os.path.join(path, entry))
+            else:
                 os.unlink(entry, dir_fd=fd)
-            elif stat.S_ISREG(est.st_mode):
-                os.chown(entry, 0, 0, dir_fd=fd, follow_symlinks=False)
 finally:
     os.close(fd)
 PY
@@ -181,7 +187,7 @@ migrate_openbox_config() {
   fi
 
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
-    python3 - "${rc}" <<'PY'
+    /usr/bin/python3 -I -S - "${rc}" <<'PY'
 import os
 import sys
 import tempfile
@@ -331,10 +337,12 @@ if (( EUID == 0 )); then
   mkdir -pm1777 /dev/input /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
 
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
+  state_dir="${WECHAT_STATE_DIR:-/var/lib/wechat-selkies}"
   mkdir -p /config
-  prepare_secure_dir "${cache_dir}" 0 0 0700
-  prepare_secure_dir /var/lib/wechat-selkies 0 0 0700
-  /usr/local/bin/wechat-supervisor bootstrap
+  prepare_secure_dir "${cache_dir}" 0 0 0700 true
+  prepare_secure_dir "${state_dir}" 0 0 0755 false
+  prepare_secure_dir "${state_dir}/staging" 0 0 0700 true
+  /usr/local/bin/wechat-supervisor bootstrap --cache-dir "${cache_dir}" --state-dir "${state_dir}"
   select_wechat_icon
 
   session_cmd=(setpriv --reuid="${uid}" --regid="${gid}" --groups="${session_groups// /,}")
@@ -357,10 +365,11 @@ if (( EUID == 0 )); then
   fi
 
   runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700
+  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false
 
   "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"
 
+  cd /config
   exec "${session_cmd[@]}" /etc/container-entrypoint.sh "$@"
 fi
 
@@ -375,4 +384,5 @@ if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
   export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
 fi
 migrate_openbox_config
+cd /config
 exec /etc/container-entrypoint.sh "$@"

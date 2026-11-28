@@ -91,9 +91,10 @@ RUN selkies-privileged-files restore && \
     chmod 1777 /tmp && \
     chown -R -h 0:0 /bin /sbin /lib /usr/bin /usr/sbin /usr/libexec /usr/local /usr/lib /etc /var/lib/dpkg /var/cache/apt /opt && \
     if [ -d /lib64 ]; then chown -R -h 0:0 /lib64; fi && \
-    mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
+    mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies/staging /etc/xdg/openbox /etc/xdg/labwc && \
     chown -R 0:0 /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
-    chmod 0700 /var/lib/wechat-selkies && \
+    chmod 0755 /var/lib/wechat-selkies && \
+    chmod 0700 /var/lib/wechat-selkies/staging && \
     chown -R 1000:1000 /etc/service && \
     chown 1000:1000 /config && \
     usermod -d /config ubuntu

@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -94,6 +95,11 @@ pub fn ensure_persistent_machine_id(persisted_path: &Path, targets: &[&Path]) ->
             if let Some(parent) = persisted_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if let Ok(meta) = fs::symlink_metadata(persisted_path) {
+                if !meta.file_type().is_file() {
+                    let _ = fs::remove_file(persisted_path);
+                }
+            }
             fs::write(persisted_path, format!("{candidate}\n")).with_context(|| {
                 format!(
                     "failed to write persistent machine-id {}",
@@ -121,7 +127,16 @@ pub fn ensure_persistent_machine_id(persisted_path: &Path, targets: &[&Path]) ->
 }
 
 fn read_valid_machine_id(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(64).read_to_string(&mut raw).ok()?;
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(trimmed)
@@ -275,10 +290,19 @@ fn prune_old_cached_debs(cache_dir: &Path, arch: &str, keep: &Path) {
 }
 
 fn stage_verified_deb(deb_path: &Path, state_dir: &Path, expected_sha256: &str) -> Result<PathBuf> {
-    let staged = state_dir.join(format!("install-{}.deb", std::process::id()));
+    let staging_dir = state_dir.join("staging");
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
+    let staged = staging_dir.join(format!("install-{}.deb", std::process::id()));
     let mut src = File::open(deb_path)
         .with_context(|| format!("failed to open cached package {}", deb_path.display()))?;
-    let mut dst = File::create(&staged)
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&staged)
         .with_context(|| format!("failed to create staged package {}", staged.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 128 * 1024];
@@ -420,11 +444,28 @@ mod tests {
         let expected = sha256_file(&src).unwrap();
 
         let staged = stage_verified_deb(&src, &state_dir, &expected).unwrap();
-        assert_eq!(staged.parent(), Some(state_dir.as_path()));
+        assert_eq!(staged.parent(), Some(state_dir.join("staging").as_path()));
         assert_eq!(fs::read(&staged).unwrap(), b"fake-deb-payload");
 
         let bad = "0".repeat(64);
         assert!(stage_verified_deb(&src, &state_dir, &bad).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_regular_machine_id_files() {
+        let dir = unique_temp_dir("nonreg");
+        let fifo = dir.join("machine-id");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert!(read_valid_machine_id(&fifo).is_none());
+
+        let target = dir.join("target");
+        let id = ensure_persistent_machine_id(&fifo, &[&target]).unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
