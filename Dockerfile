@@ -89,7 +89,8 @@ RUN selkies-privileged-files restore && \
     chown -h 0:0 / /usr /var /var/lib /var/cache /tmp && \
     chmod 0755 / /usr /var /var/lib /var/cache && \
     chmod 1777 /tmp && \
-    chown -R -h 0:0 /bin /sbin /lib /usr/bin /usr/sbin /usr/libexec /usr/local /usr/lib /etc /var/lib/dpkg /var/cache/apt /opt && \
+    chown -R -h 0:0 /root /bin /sbin /lib /usr /etc /var/lib/dpkg /var/cache/apt /opt && \
+    chmod 0700 /root && \
     if [ -d /lib64 ]; then chown -R -h 0:0 /lib64; fi && \
     mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies/staging /etc/xdg/openbox /etc/xdg/labwc && \
     chown -R 0:0 /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \

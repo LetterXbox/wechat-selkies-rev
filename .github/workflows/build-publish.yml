@@ -94,7 +94,7 @@ jobs:
           '
           docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
             set -eu
-            for p in / /usr /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/wechat-selkies /bin/bash; do
+            for p in / /root /usr /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/wechat-selkies /bin/bash; do
               if [ -w "${p}" ]; then
                 echo "Expected ${p} to be non-writable by UID 1000" >&2
                 exit 1

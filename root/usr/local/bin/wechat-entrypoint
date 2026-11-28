@@ -121,26 +121,29 @@ prepare_secure_dir() {
   local require_root_ancestors="${6:-false}"
   /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" "${require_root_ancestors}" <<'PY'
 import os
-import shutil
 import stat
 import sys
 
-path = os.path.normpath(sys.argv[1])
+raw_path = sys.argv[1]
 uid = int(sys.argv[2])
 gid = int(sys.argv[3])
 mode = int(sys.argv[4], 8)
 sanitize_files = sys.argv[5] == "true"
 require_root_ancestors = sys.argv[6] == "true"
 
-if not os.path.isabs(path):
-    sys.exit(f"path must be absolute: {path}")
+if not os.path.isabs(raw_path):
+    sys.exit(f"path must be absolute: {raw_path}")
+if ".." in raw_path.split("/"):
+    sys.exit(f"refusing parent-traversal component in path: {raw_path}")
+
+path = os.path.normpath(raw_path)
 
 parent = os.path.dirname(path)
 if parent and parent != path:
     if require_root_ancestors:
         cur = "/"
         parts = [p for p in parent.split("/") if p]
-        for idx, part in enumerate(parts + [None]):
+        for part in parts + [None]:
             st = os.lstat(cur)
             if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
                 sys.exit(f"refusing non-directory ancestor: {cur}")
@@ -156,21 +159,50 @@ if parent and parent != path:
         if os.path.realpath(parent) != os.path.abspath(parent):
             sys.exit(f"refusing symlinked parent directory: {parent}")
 
-try:
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        os.unlink(path)
-except FileNotFoundError:
-    pass
+if require_root_ancestors:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        os.mkdir(path, mode)
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            sys.exit(f"refusing non-directory state path: {path}")
+        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            sys.exit(f"refusing untrusted existing state directory: {path}")
+else:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    try:
+        os.mkdir(path, mode)
+    except FileExistsError:
+        pass
 
-try:
-    os.mkdir(path, mode)
-except FileExistsError:
-    pass
+
+def rmtree_dirfd(dir_fd: int, name: str) -> None:
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for child in os.listdir(sub_fd):
+            cst = os.lstat(child, dir_fd=sub_fd)
+            if stat.S_ISDIR(cst.st_mode):
+                rmtree_dirfd(sub_fd, child)
+            else:
+                os.unlink(child, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
 
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 fd = os.open(path, flags)
 try:
+    if require_root_ancestors:
+        fst = os.fstat(fd)
+        if fst.st_uid != 0 or (fst.st_mode & 0o022) != 0:
+            sys.exit(f"refusing untrusted state directory descriptor: {path}")
     os.fchown(fd, uid, gid)
     os.fchmod(fd, mode)
     if sanitize_files:
@@ -179,7 +211,7 @@ try:
             if stat.S_ISREG(est.st_mode):
                 os.chown(entry, uid, gid, dir_fd=fd, follow_symlinks=False)
             elif stat.S_ISDIR(est.st_mode):
-                shutil.rmtree(os.path.join(path, entry))
+                rmtree_dirfd(fd, entry)
             else:
                 os.unlink(entry, dir_fd=fd)
 finally:

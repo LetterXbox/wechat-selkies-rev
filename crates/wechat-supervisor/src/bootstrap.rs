@@ -96,6 +96,30 @@ impl PinnedDir {
         Ok(())
     }
 
+    fn write_atomic_file(&self, name: &str, content: &[u8], mode: u32) -> Result<()> {
+        let tmp_name = format!(".{name}.{}.tmp", std::process::id());
+        self.unlink(&tmp_name);
+        let mut out = self.create_exclusive_file(&tmp_name, mode)?;
+        out.write_all(content)?;
+        out.flush()?;
+        out.set_permissions(fs::Permissions::from_mode(mode))?;
+        drop(out);
+        self.rename(&tmp_name, name)
+    }
+
+    fn ensure_regular_mode(&self, name: &str, mode: u32) {
+        if let Ok(file) = self.open_regular_read(name) {
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        }
+    }
+
+    fn read_regular_string(&self, name: &str, limit: u64) -> Option<String> {
+        let file = self.open_regular_read(name).ok()?;
+        let mut out = String::new();
+        file.take(limit).read_to_string(&mut out).ok()?;
+        Some(out)
+    }
+
     fn list_names(&self) -> Vec<String> {
         let dup_fd = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
@@ -153,6 +177,7 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
         .with_context(|| format!("failed to create state dir {}", cfg.state_dir.display()))?;
 
     let cache_dir = PinnedDir::open(&cfg.cache_dir)?;
+    let state_dir = PinnedDir::open(&cfg.state_dir)?;
 
     if let Err(err) = ensure_persistent_machine_id_in_dir(
         &cache_dir,
@@ -165,17 +190,15 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
         eprintln!("[wechat-bootstrap] Warning: could not sync persistent machine-id: {err}");
     }
 
-    let marker_path = cfg.state_dir.join(INSTALLED_MARKER);
-    let version_marker_path = cfg.state_dir.join(INSTALLED_VERSION_MARKER);
     if let Some(expected) = pkg.expected_sha256.as_deref() {
-        if is_already_installed(&marker_path, expected) {
+        if is_already_installed(&state_dir, expected) {
             eprintln!(
                 "[wechat-bootstrap] WeChat {} ({}) already installed (sha256 {}...)",
                 pkg.version,
                 pkg.arch,
                 &expected[..12]
             );
-            ensure_readable_file(&version_marker_path);
+            state_dir.ensure_regular_mode(INSTALLED_VERSION_MARKER, 0o644);
             sync_runtime_icons();
             return Ok(());
         }
@@ -191,8 +214,16 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     let _ = fs::remove_file(&staged_deb);
     install_res?;
 
-    fs::write(&marker_path, format!("{actual_sha256}\n"))?;
-    write_readable_file(&version_marker_path, &format!("{installed_version}\n"))?;
+    state_dir.write_atomic_file(
+        INSTALLED_MARKER,
+        format!("{actual_sha256}\n").as_bytes(),
+        0o644,
+    )?;
+    state_dir.write_atomic_file(
+        INSTALLED_VERSION_MARKER,
+        format!("{installed_version}\n").as_bytes(),
+        0o644,
+    )?;
     sync_runtime_icons();
 
     eprintln!(
@@ -301,23 +332,12 @@ pub fn read_installed_version(state_dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn write_readable_file(path: &Path, content: &str) -> Result<()> {
-    fs::write(path, content)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
-    Ok(())
-}
-
-fn ensure_readable_file(path: &Path) {
-    if path.exists() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
-    }
-}
-
-fn is_already_installed(marker_path: &Path, expected_sha256: &str) -> bool {
+fn is_already_installed(state_dir: &PinnedDir, expected_sha256: &str) -> bool {
     if !Path::new("/usr/bin/wechat").exists() {
         return false;
     }
-    fs::read_to_string(marker_path)
+    state_dir
+        .read_regular_string(INSTALLED_MARKER, 128)
         .map(|s| s.trim().eq_ignore_ascii_case(expected_sha256))
         .unwrap_or(false)
 }
@@ -635,8 +655,11 @@ mod tests {
     #[test]
     fn writes_version_marker_with_world_readable_mode() {
         let dir = unique_temp_dir("mode");
+        let pinned = PinnedDir::open(&dir).unwrap();
+        pinned
+            .write_atomic_file(INSTALLED_VERSION_MARKER, b"4.1.13.29\n", 0o644)
+            .unwrap();
         let marker = dir.join(INSTALLED_VERSION_MARKER);
-        write_readable_file(&marker, "4.1.13.29\n").unwrap();
         let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         assert_eq!(read_installed_version(&dir).as_deref(), Some("4.1.13.29"));
