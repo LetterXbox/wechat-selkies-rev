@@ -308,10 +308,24 @@ fn ensure_persistent_machine_id_in_dir(
             continue;
         };
         if !parent.exists() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!(
+                    "[wechat-bootstrap] Warning: failed to create {}: {err}",
+                    parent.display()
+                );
+                continue;
+            }
         }
-        if let Ok(target_dir) = PinnedDir::open(parent) {
-            let _ = target_dir.write_atomic_file(target_name, content.as_bytes(), 0o644);
+        match PinnedDir::open(parent)
+            .and_then(|d| d.write_atomic_file(target_name, content.as_bytes(), 0o644))
+        {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!(
+                    "[wechat-bootstrap] Warning: failed to sync machine-id to {}: {err}",
+                    target.display()
+                );
+            }
         }
     }
 
@@ -466,18 +480,25 @@ fn stage_reader_to_verified_deb(
     expected_sha256: Option<&str>,
 ) -> Result<(PathBuf, String)> {
     let staging_dir = state_dir.join("staging");
-    fs::create_dir_all(&staging_dir)
-        .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
-    fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
-    let staged = staging_dir.join(format!("install-{}.deb", std::process::id()));
-    let _ = fs::remove_file(&staged);
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&staged)
-        .with_context(|| format!("failed to create staged package {}", staged.display()))?;
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        verify_trusted_root_dir(&staging_dir)?;
+    } else if fs::symlink_metadata(&staging_dir).is_err() {
+        fs::create_dir_all(&staging_dir)
+            .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
+    }
+    let staging_pinned = PinnedDir::open(&staging_dir)?;
+    if is_root {
+        staging_pinned.verify_root_owned_unwritable(&staging_dir)?;
+    }
+    if unsafe { libc::fchmod(staging_pinned.fd, 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to chmod {}", staging_dir.display()));
+    }
+    let staged_name = format!("install-{}.deb", std::process::id());
+    staging_pinned.unlink(&staged_name);
+    let mut dst = staging_pinned.create_exclusive_file(&staged_name, 0o600)?;
+    let staged = staging_dir.join(&staged_name);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 128 * 1024];
     loop {
@@ -492,7 +513,7 @@ fn stage_reader_to_verified_deb(
     let actual = hex::encode(hasher.finalize());
     if let Some(expected) = expected_sha256 {
         if let Err(err) = verify_digest(&actual, expected) {
-            let _ = fs::remove_file(&staged);
+            staging_pinned.unlink(&staged_name);
             return Err(err);
         }
     }
