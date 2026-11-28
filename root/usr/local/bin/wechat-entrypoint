@@ -3,6 +3,11 @@ set -euo pipefail
 
 cd /
 
+if (( EUID == 0 )); then
+  export HOME="/root"
+  unset XDG_CONFIG_HOME DPKG_ADMINDIR APT_CONFIG
+fi
+
 fail() {
   echo "[wechat-entrypoint] Error: $*" >&2
   exit 1
@@ -89,7 +94,6 @@ if is_true "${SELKIES_PELORUS:-false}"; then
   fi
 fi
 
-export HOME="/config"
 export SELKIES_PORT="${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
 export SELKIES_HTTPS_PORT="${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
 export SELKIES_ENABLE_HTTPS="${SELKIES_ENABLE_HTTPS:-false}"
@@ -114,7 +118,8 @@ prepare_secure_dir() {
   local owner_gid="$3"
   local mode_oct="$4"
   local sanitize_files="${5:-false}"
-  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" <<'PY'
+  local require_root_ancestors="${6:-false}"
+  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" "${require_root_ancestors}" <<'PY'
 import os
 import shutil
 import stat
@@ -125,15 +130,31 @@ uid = int(sys.argv[2])
 gid = int(sys.argv[3])
 mode = int(sys.argv[4], 8)
 sanitize_files = sys.argv[5] == "true"
+require_root_ancestors = sys.argv[6] == "true"
 
 if not os.path.isabs(path):
     sys.exit(f"path must be absolute: {path}")
 
 parent = os.path.dirname(path)
 if parent and parent != path:
-    os.makedirs(parent, exist_ok=True)
-    if os.path.realpath(parent) != os.path.abspath(parent):
-        sys.exit(f"refusing symlinked parent directory: {parent}")
+    if require_root_ancestors:
+        cur = "/"
+        parts = [p for p in parent.split("/") if p]
+        for idx, part in enumerate(parts + [None]):
+            st = os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                sys.exit(f"refusing non-directory ancestor: {cur}")
+            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                sys.exit(f"refusing non-root or writable ancestor: {cur}")
+            if part is not None:
+                nxt = os.path.join(cur, part)
+                if not os.path.lexists(nxt):
+                    os.mkdir(nxt, 0o755)
+                cur = nxt
+    else:
+        os.makedirs(parent, exist_ok=True)
+        if os.path.realpath(parent) != os.path.abspath(parent):
+            sys.exit(f"refusing symlinked parent directory: {parent}")
 
 try:
     st = os.lstat(path)
@@ -339,9 +360,9 @@ if (( EUID == 0 )); then
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
   state_dir="${WECHAT_STATE_DIR:-/var/lib/wechat-selkies}"
   mkdir -p /config
-  prepare_secure_dir "${cache_dir}" 0 0 0700 true
-  prepare_secure_dir "${state_dir}" 0 0 0755 false
-  prepare_secure_dir "${state_dir}/staging" 0 0 0700 true
+  prepare_secure_dir "${cache_dir}" 0 0 0700 true false
+  prepare_secure_dir "${state_dir}" 0 0 0755 false true
+  prepare_secure_dir "${state_dir}/staging" 0 0 0700 true true
   /usr/local/bin/wechat-supervisor bootstrap --cache-dir "${cache_dir}" --state-dir "${state_dir}"
   select_wechat_icon
 
@@ -365,8 +386,9 @@ if (( EUID == 0 )); then
   fi
 
   runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false
+  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false false
 
+  export HOME="/config"
   "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"
 
   cd /config
@@ -377,6 +399,7 @@ if [[ ! -x /usr/bin/wechat ]]; then
   fail "Running non-root without a pre-installed /usr/bin/wechat. Start as root for first-boot bootstrap or build with INSTALL_WECHAT_AT_BUILD=true."
 fi
 
+export HOME="/config"
 select_wechat_icon
 verify_profile_access
 if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then

@@ -1,7 +1,10 @@
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,13 +12,129 @@ use std::time::Duration;
 
 use crate::config::BootstrapConfig;
 use crate::manifest::{
-    debian_arch_from_rust, load_manifest, resolve_package, sha256_file, verify_digest,
-    ResolvedPackage,
+    debian_arch_from_rust, load_manifest, resolve_package, verify_digest, ResolvedPackage,
 };
 
 const INSTALLED_MARKER: &str = "installed.sha256";
 const INSTALLED_VERSION_MARKER: &str = "installed.version";
 const MACHINE_ID_FILE: &str = "machine-id";
+
+struct PinnedDir {
+    fd: RawFd,
+}
+
+impl PinnedDir {
+    fn open(path: &Path) -> Result<Self> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("invalid directory path {}", path.display()))?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to open directory {}", path.display()));
+        }
+        Ok(Self { fd })
+    }
+
+    fn open_regular_read(&self, name: &str) -> Result<File> {
+        let c_name = CString::new(name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to open {name}"));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !file.metadata()?.file_type().is_file() {
+            bail!("{name} is not a regular file");
+        }
+        Ok(file)
+    }
+
+    fn create_exclusive_file(&self, name: &str, mode: u32) -> Result<File> {
+        let c_name = CString::new(name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd,
+                c_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to create {name}"));
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn unlink(&self, name: &str) {
+        if let Ok(c_name) = CString::new(name) {
+            unsafe {
+                libc::unlinkat(self.fd, c_name.as_ptr(), 0);
+            }
+        }
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let c_from = CString::new(from)?;
+        let c_to = CString::new(to)?;
+        let rc = unsafe { libc::renameat(self.fd, c_from.as_ptr(), self.fd, c_to.as_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to rename {from} to {to}"));
+        }
+        Ok(())
+    }
+
+    fn list_names(&self) -> Vec<String> {
+        let dup_fd = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Vec::new();
+        }
+        let dir = unsafe { libc::fdopendir(dup_fd) };
+        if dir.is_null() {
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                break;
+            }
+            let cstr = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Ok(name) = cstr.to_str() {
+                if name != "." && name != ".." {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        unsafe {
+            libc::closedir(dir);
+        }
+        names
+    }
+}
+
+impl Drop for PinnedDir {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
 
 pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     let manifest = load_manifest(&cfg.manifest_path)?;
@@ -33,8 +152,11 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     fs::create_dir_all(&cfg.state_dir)
         .with_context(|| format!("failed to create state dir {}", cfg.state_dir.display()))?;
 
-    if let Err(err) = ensure_persistent_machine_id(
-        &cfg.cache_dir.join(MACHINE_ID_FILE),
+    let cache_dir = PinnedDir::open(&cfg.cache_dir)?;
+
+    if let Err(err) = ensure_persistent_machine_id_in_dir(
+        &cache_dir,
+        MACHINE_ID_FILE,
         &[
             Path::new("/etc/machine-id"),
             Path::new("/var/lib/dbus/machine-id"),
@@ -44,6 +166,7 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     }
 
     let marker_path = cfg.state_dir.join(INSTALLED_MARKER);
+    let version_marker_path = cfg.state_dir.join(INSTALLED_VERSION_MARKER);
     if let Some(expected) = pkg.expected_sha256.as_deref() {
         if is_already_installed(&marker_path, expected) {
             eprintln!(
@@ -52,13 +175,13 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
                 pkg.arch,
                 &expected[..12]
             );
+            ensure_readable_file(&version_marker_path);
             sync_runtime_icons();
             return Ok(());
         }
     }
 
-    let (deb_path, actual_sha256) = ensure_cached_deb(&cfg.cache_dir, &pkg)?;
-    let staged_deb = stage_verified_deb(&deb_path, &cfg.state_dir, &actual_sha256)?;
+    let (staged_deb, actual_sha256) = ensure_and_stage_deb(&cache_dir, &cfg.state_dir, &pkg)?;
     let install_res = install_deb(&staged_deb);
     let installed_version = if install_res.is_ok() {
         query_dpkg_version(&staged_deb).unwrap_or_else(|| pkg.version.clone())
@@ -69,10 +192,7 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     install_res?;
 
     fs::write(&marker_path, format!("{actual_sha256}\n"))?;
-    fs::write(
-        cfg.state_dir.join(INSTALLED_VERSION_MARKER),
-        format!("{installed_version}\n"),
-    )?;
+    write_readable_file(&version_marker_path, &format!("{installed_version}\n"))?;
     sync_runtime_icons();
 
     eprintln!(
@@ -84,28 +204,39 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn ensure_persistent_machine_id(persisted_path: &Path, targets: &[&Path]) -> Result<String> {
-    let machine_id = match read_valid_machine_id(persisted_path) {
+    let parent = persisted_path
+        .parent()
+        .context("persisted machine-id path must have a parent directory")?;
+    let name = persisted_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("persisted machine-id path must have a valid filename")?;
+    fs::create_dir_all(parent)?;
+    let dir = PinnedDir::open(parent)?;
+    ensure_persistent_machine_id_in_dir(&dir, name, targets)
+}
+
+fn ensure_persistent_machine_id_in_dir(
+    dir: &PinnedDir,
+    name: &str,
+    targets: &[&Path],
+) -> Result<String> {
+    let machine_id = match read_valid_machine_id_from_dir(dir, name) {
         Some(existing) => existing,
         None => {
             let candidate = targets
                 .iter()
                 .find_map(|p| read_valid_machine_id(p))
                 .unwrap_or(generate_machine_id()?);
-            if let Some(parent) = persisted_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if let Ok(meta) = fs::symlink_metadata(persisted_path) {
-                if !meta.file_type().is_file() {
-                    let _ = fs::remove_file(persisted_path);
-                }
-            }
-            fs::write(persisted_path, format!("{candidate}\n")).with_context(|| {
-                format!(
-                    "failed to write persistent machine-id {}",
-                    persisted_path.display()
-                )
-            })?;
+            let tmp_name = format!(".{name}.{}.tmp", std::process::id());
+            dir.unlink(&tmp_name);
+            let mut out = dir.create_exclusive_file(&tmp_name, 0o600)?;
+            out.write_all(format!("{candidate}\n").as_bytes())?;
+            out.flush()?;
+            drop(out);
+            dir.rename(&tmp_name, name)?;
             candidate
         }
     };
@@ -126,6 +257,11 @@ pub fn ensure_persistent_machine_id(persisted_path: &Path, targets: &[&Path]) ->
     Ok(machine_id)
 }
 
+fn read_valid_machine_id_from_dir(dir: &PinnedDir, name: &str) -> Option<String> {
+    let file = dir.open_regular_read(name).ok()?;
+    parse_machine_id_from_file(file)
+}
+
 fn read_valid_machine_id(path: &Path) -> Option<String> {
     let file = OpenOptions::new()
         .read(true)
@@ -135,6 +271,10 @@ fn read_valid_machine_id(path: &Path) -> Option<String> {
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
+    parse_machine_id_from_file(file)
+}
+
+fn parse_machine_id_from_file(file: File) -> Option<String> {
     let mut raw = String::new();
     file.take(64).read_to_string(&mut raw).ok()?;
     let trimmed = raw.trim().to_ascii_lowercase();
@@ -161,6 +301,18 @@ pub fn read_installed_version(state_dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn write_readable_file(path: &Path, content: &str) -> Result<()> {
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+fn ensure_readable_file(path: &Path) {
+    if path.exists() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    }
+}
+
 fn is_already_installed(marker_path: &Path, expected_sha256: &str) -> bool {
     if !Path::new("/usr/bin/wechat").exists() {
         return false;
@@ -170,56 +322,88 @@ fn is_already_installed(marker_path: &Path, expected_sha256: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn ensure_cached_deb(cache_dir: &Path, pkg: &ResolvedPackage) -> Result<(PathBuf, String)> {
+fn ensure_and_stage_deb(
+    cache_dir: &PinnedDir,
+    state_dir: &Path,
+    pkg: &ResolvedPackage,
+) -> Result<(PathBuf, String)> {
     if let Some(expected) = pkg.expected_sha256.as_deref() {
-        let cached = cache_dir.join(format!("wechat-{}-{}.deb", pkg.arch, &expected[..16]));
-        if cached.exists() {
-            match sha256_file(&cached) {
-                Ok(actual) if actual == expected => {
-                    eprintln!(
-                        "[wechat-bootstrap] Using verified cached package {}",
-                        cached.display()
-                    );
-                    return Ok((cached, actual));
-                }
-                Ok(actual) => {
-                    eprintln!(
-                        "[wechat-bootstrap] Cached package checksum mismatch ({actual}), re-downloading"
-                    );
-                    let _ = fs::remove_file(&cached);
+        let cached_name = format!("wechat-{}-{}.deb", pkg.arch, &expected[..16]);
+        if let Ok(mut cached_file) = cache_dir.open_regular_read(&cached_name) {
+            match stage_reader_to_verified_deb(&mut cached_file, state_dir, Some(expected)) {
+                Ok((staged, actual)) => {
+                    eprintln!("[wechat-bootstrap] Using verified cached package {cached_name}");
+                    return Ok((staged, actual));
                 }
                 Err(err) => {
-                    eprintln!("[wechat-bootstrap] Failed reading cached package: {err}");
-                    let _ = fs::remove_file(&cached);
+                    eprintln!(
+                        "[wechat-bootstrap] Cached package {cached_name} unusable ({err}), re-downloading"
+                    );
+                    cache_dir.unlink(&cached_name);
                 }
             }
         }
     }
 
-    let tmp_path = cache_dir.join(format!(".wechat-{}-{}.part", pkg.arch, std::process::id()));
-    let actual_sha256 = download_and_hash(&pkg.url, &tmp_path)?;
+    let tmp_name = format!(".wechat-{}-{}.part", pkg.arch, std::process::id());
+    cache_dir.unlink(&tmp_name);
+    let actual_sha256 = download_and_hash_in_dir(&pkg.url, cache_dir, &tmp_name)?;
 
     if let Some(expected) = pkg.expected_sha256.as_deref() {
         if let Err(err) = verify_digest(&actual_sha256, expected) {
-            let _ = fs::remove_file(&tmp_path);
+            cache_dir.unlink(&tmp_name);
             return Err(err);
         }
     }
 
-    let final_path = cache_dir.join(format!("wechat-{}-{}.deb", pkg.arch, &actual_sha256[..16]));
-    fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "failed to move verified package {} to {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
-    prune_old_cached_debs(cache_dir, &pkg.arch, &final_path);
+    let final_name = format!("wechat-{}-{}.deb", pkg.arch, &actual_sha256[..16]);
+    cache_dir.rename(&tmp_name, &final_name)?;
+    prune_old_cached_debs(cache_dir, &pkg.arch, &final_name);
 
-    Ok((final_path, actual_sha256))
+    let mut verified_file = cache_dir.open_regular_read(&final_name)?;
+    stage_reader_to_verified_deb(&mut verified_file, state_dir, Some(&actual_sha256))
 }
 
-fn download_and_hash(url: &str, dest: &Path) -> Result<String> {
+fn stage_reader_to_verified_deb(
+    src: &mut File,
+    state_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let staging_dir = state_dir.join("staging");
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
+    fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
+    let staged = staging_dir.join(format!("install-{}.deb", std::process::id()));
+    let _ = fs::remove_file(&staged);
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staged)
+        .with_context(|| format!("failed to create staged package {}", staged.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    dst.flush()?;
+    let actual = hex::encode(hasher.finalize());
+    if let Some(expected) = expected_sha256 {
+        if let Err(err) = verify_digest(&actual, expected) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+    }
+    Ok((staged, actual))
+}
+
+fn download_and_hash_in_dir(url: &str, dir: &PinnedDir, tmp_name: &str) -> Result<String> {
     eprintln!("[wechat-bootstrap] Downloading official WeChat package from {url}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
@@ -230,18 +414,19 @@ fn download_and_hash(url: &str, dest: &Path) -> Result<String> {
 
     let mut last_err = None;
     for attempt in 1..=3 {
+        dir.unlink(tmp_name);
         let attempt_result = agent
             .get(url)
             .header("User-Agent", "wechat-selkies-rev/0.1")
             .call()
             .map_err(anyhow::Error::from)
-            .and_then(|resp| stream_response_to_file(resp, dest));
+            .and_then(|resp| stream_response_to_dir(resp, dir, tmp_name));
 
         match attempt_result {
             Ok(digest) => return Ok(digest),
             Err(err) => {
                 eprintln!("[wechat-bootstrap] Download attempt {attempt}/3 failed: {err}");
-                let _ = fs::remove_file(dest);
+                dir.unlink(tmp_name);
                 last_err = Some(err.to_string());
                 std::thread::sleep(Duration::from_secs(3 * attempt as u64));
             }
@@ -253,10 +438,13 @@ fn download_and_hash(url: &str, dest: &Path) -> Result<String> {
     )
 }
 
-fn stream_response_to_file(resp: ureq::http::Response<ureq::Body>, dest: &Path) -> Result<String> {
+fn stream_response_to_dir(
+    resp: ureq::http::Response<ureq::Body>,
+    dir: &PinnedDir,
+    tmp_name: &str,
+) -> Result<String> {
     let mut reader = resp.into_body().into_reader();
-    let mut out =
-        File::create(dest).with_context(|| format!("failed to create {}", dest.display()))?;
+    let mut out = dir.create_exclusive_file(tmp_name, 0o600)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 128 * 1024];
     loop {
@@ -271,60 +459,21 @@ fn stream_response_to_file(resp: ureq::http::Response<ureq::Body>, dest: &Path) 
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn prune_old_cached_debs(cache_dir: &Path, arch: &str, keep: &Path) {
+fn prune_old_cached_debs(dir: &PinnedDir, arch: &str, keep: &str) {
     let prefix = format!("wechat-{arch}-");
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep {
+    for name in dir.list_names() {
+        if name == keep {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with(&prefix) && name.ends_with(".deb") {
-                let _ = fs::remove_file(path);
-            }
+        if name.starts_with(&prefix) && name.ends_with(".deb") {
+            dir.unlink(&name);
         }
     }
-}
-
-fn stage_verified_deb(deb_path: &Path, state_dir: &Path, expected_sha256: &str) -> Result<PathBuf> {
-    let staging_dir = state_dir.join("staging");
-    fs::create_dir_all(&staging_dir)
-        .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
-    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
-    let staged = staging_dir.join(format!("install-{}.deb", std::process::id()));
-    let mut src = File::open(deb_path)
-        .with_context(|| format!("failed to open cached package {}", deb_path.display()))?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&staged)
-        .with_context(|| format!("failed to create staged package {}", staged.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 128 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n])?;
-    }
-    dst.flush()?;
-    let staged_sha = hex::encode(hasher.finalize());
-    if let Err(err) = verify_digest(&staged_sha, expected_sha256) {
-        let _ = fs::remove_file(&staged);
-        return Err(err);
-    }
-    Ok(staged)
 }
 
 fn install_deb(deb_path: &Path) -> Result<()> {
     let status = Command::new("dpkg")
+        .env("HOME", "/root")
         .arg("-i")
         .arg(deb_path)
         .status()
@@ -335,6 +484,7 @@ fn install_deb(deb_path: &Path) -> Result<()> {
 
     eprintln!("[wechat-bootstrap] dpkg reported missing dependencies, running apt-get -f install");
     let fix = Command::new("apt-get")
+        .env("HOME", "/root")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["install", "-f", "-y", "--no-install-recommends"])
         .status()
@@ -347,6 +497,7 @@ fn install_deb(deb_path: &Path) -> Result<()> {
 
 fn query_dpkg_version(deb_path: &Path) -> Option<String> {
     let out = Command::new("dpkg-deb")
+        .env("HOME", "/root")
         .args(["-f"])
         .arg(deb_path)
         .arg("Version")
@@ -383,6 +534,7 @@ fn sync_runtime_icons() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::sha256_file;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -435,37 +587,59 @@ mod tests {
     }
 
     #[test]
-    fn stages_and_verifies_deb_in_state_dir() {
+    fn stages_and_verifies_deb_through_pinned_dir() {
         let dir = unique_temp_dir("stage");
-        let src = dir.join("cached.deb");
+        let cache = dir.join("cache");
         let state_dir = dir.join("state");
+        fs::create_dir_all(&cache).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
+        let src = cache.join("cached.deb");
         fs::write(&src, b"fake-deb-payload").unwrap();
         let expected = sha256_file(&src).unwrap();
 
-        let staged = stage_verified_deb(&src, &state_dir, &expected).unwrap();
+        let pinned = PinnedDir::open(&cache).unwrap();
+        let mut reader = pinned.open_regular_read("cached.deb").unwrap();
+        let (staged, actual) =
+            stage_reader_to_verified_deb(&mut reader, &state_dir, Some(&expected)).unwrap();
+        assert_eq!(actual, expected);
         assert_eq!(staged.parent(), Some(state_dir.join("staging").as_path()));
         assert_eq!(fs::read(&staged).unwrap(), b"fake-deb-payload");
 
+        let mut reader2 = pinned.open_regular_read("cached.deb").unwrap();
         let bad = "0".repeat(64);
-        assert!(stage_verified_deb(&src, &state_dir, &bad).is_err());
+        assert!(stage_reader_to_verified_deb(&mut reader2, &state_dir, Some(&bad)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rejects_non_regular_machine_id_files() {
+    fn rejects_non_regular_files_in_pinned_dir_and_machine_id() {
         let dir = unique_temp_dir("nonreg");
         let fifo = dir.join("machine-id");
-        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
         let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(rc, 0);
+
+        let pinned = PinnedDir::open(&dir).unwrap();
+        assert!(pinned.open_regular_read("machine-id").is_err());
         assert!(read_valid_machine_id(&fifo).is_none());
 
         let target = dir.join("target");
         let id = ensure_persistent_machine_id(&fifo, &[&target]).unwrap();
         assert_eq!(id.len(), 32);
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_version_marker_with_world_readable_mode() {
+        let dir = unique_temp_dir("mode");
+        let marker = dir.join(INSTALLED_VERSION_MARKER);
+        write_readable_file(&marker, "4.1.13.29\n").unwrap();
+        let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert_eq!(read_installed_version(&dir).as_deref(), Some("4.1.13.29"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
-
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct WeChatManifest {
@@ -99,7 +95,12 @@ pub fn normalize_sha256(input: &str) -> Result<String> {
     Ok(trimmed)
 }
 
+#[cfg(test)]
 pub fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::fs::File;
+    use std::io::Read;
+
     let mut file = File::open(path)
         .with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let mut hasher = Sha256::new();
