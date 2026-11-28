@@ -74,12 +74,12 @@ Pelorus is **disabled by default** (`SELKIES_PELORUS=false`) and refuses to star
 
 1. **Recommended (container Basic Auth):** Set `SELKIES_PELORUS=true` alongside `PASSWORD` (or a mounted secret file via `SELKIES_BASIC_AUTH_PASSWORD_FILE`) and optional `CUSTOM_USER` (defaults to `abc`).
    - **Behind Authelia / SSO without a second browser login prompt:** Keep `PASSWORD` enabled on the container so its published port is never unauthenticated on the LAN, and configure your reverse proxy (after Authelia succeeds) to inject `Authorization: Basic <base64(user:password)>` upstream. Browsers sign in only through SSO, while AI agents authenticate directly to `/api/pelorus/` using HTTP Basic credentials.
-2. **Isolated loopback / proxy-only network only:** If your deployment intentionally leaves `PASSWORD` unset, you must isolate **both** container listeners (disable HTTPS `:3001` with `SELKIES_HTTPS_PORT=0` and replace `docker-compose.yml`'s `ports` list so `3012:3001` is not published on `0.0.0.0`) and opt in explicitly with `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`. For example, via `compose.pelorus-loopback.yml`:
+2. **Isolated loopback / proxy-only network only:** If your deployment intentionally leaves `PASSWORD` unset, you must isolate **both** container listeners (disable HTTPS `:3001` with `SELKIES_HTTPS_PORT=0` and replace `docker-compose.yml`'s `ports` list with `!override` — requires Docker Compose v2.24.4+ — so `3012:3001` is not published on `0.0.0.0`) and opt in explicitly with `WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true`. For example, via `compose.pelorus-loopback.yml`:
 
    ```yaml
    services:
      wechat-selkies-rev:
-       ports: !reset
+       ports: !override
          - "127.0.0.1:${WECHAT_HTTP_PORT:-3011}:3000"
        environment:
          - SELKIES_HTTPS_PORT=0

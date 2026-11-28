@@ -6,10 +6,9 @@ fail() {
   exit 1
 }
 
+# Match Rust str::trim() Unicode White_Space semantics (including U+00A0 NBSP).
 trim_ws() {
-  local value="${1:-}"
-  value="${value#"${value%%[![:space:]]*}"}"
-  printf '%s' "${value%"${value##*[![:space:]]}"}"
+  python3 -c 'import sys; sys.stdout.write(sys.argv[1].strip())' "${1:-}"
 }
 
 setting_value() {
@@ -106,6 +105,60 @@ if is_true "${NO_GAMEPAD:-false}"; then
   export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-false}"
   export SELKIES_GAMEPAD_ON_START="${SELKIES_GAMEPAD_ON_START:-false}"
 fi
+
+prepare_secure_dir() {
+  local target="$1"
+  local owner_uid="$2"
+  local owner_gid="$3"
+  local mode_oct="$4"
+  python3 - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+mode = int(sys.argv[4], 8)
+
+if not os.path.isabs(path):
+    sys.exit(f"path must be absolute: {path}")
+
+parent = os.path.dirname(path)
+if parent and parent != path:
+    os.makedirs(parent, exist_ok=True)
+    if os.path.realpath(parent) != os.path.abspath(parent):
+        sys.exit(f"refusing symlinked parent directory: {parent}")
+
+try:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+except FileNotFoundError:
+    pass
+
+try:
+    os.mkdir(path, mode)
+except FileExistsError:
+    pass
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+fd = os.open(path, flags)
+try:
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, mode)
+    if uid == 0:
+        for entry in os.listdir(fd):
+            est = os.lstat(entry, dir_fd=fd)
+            if stat.S_ISLNK(est.st_mode):
+                os.unlink(entry, dir_fd=fd)
+            elif stat.S_ISREG(est.st_mode):
+                os.chown(entry, 0, 0, dir_fd=fd, follow_symlinks=False)
+finally:
+    os.close(fd)
+PY
+}
 
 migrate_openbox_config() {
   local ob_dir="/config/.config/openbox"
@@ -278,10 +331,11 @@ if (( EUID == 0 )); then
   mkdir -pm1777 /dev/input /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
 
   cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
-  mkdir -p /config "${cache_dir}" /var/lib/wechat-selkies
+  mkdir -p /config
+  prepare_secure_dir "${cache_dir}" 0 0 0700
+  prepare_secure_dir /var/lib/wechat-selkies 0 0 0700
   /usr/local/bin/wechat-supervisor bootstrap
   select_wechat_icon
-  chown -R "${uid}:${gid}" "${cache_dir}"
 
   session_cmd=(setpriv --reuid="${uid}" --regid="${gid}" --groups="${session_groups// /,}")
   if ! "${session_cmd[@]}" sh -c 'test -w /config && test -x /config'; then
@@ -303,9 +357,7 @@ if (( EUID == 0 )); then
   fi
 
   runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-  mkdir -p "${runtime_dir}"
-  chown "${uid}:${gid}" "${runtime_dir}"
-  chmod 0700 "${runtime_dir}"
+  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700
 
   "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"
 

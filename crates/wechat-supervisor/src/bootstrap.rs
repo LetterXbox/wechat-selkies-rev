@@ -57,9 +57,16 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
     }
 
     let (deb_path, actual_sha256) = ensure_cached_deb(&cfg.cache_dir, &pkg)?;
-    install_deb(&deb_path)?;
+    let staged_deb = stage_verified_deb(&deb_path, &cfg.state_dir, &actual_sha256)?;
+    let install_res = install_deb(&staged_deb);
+    let installed_version = if install_res.is_ok() {
+        query_dpkg_version(&staged_deb).unwrap_or_else(|| pkg.version.clone())
+    } else {
+        pkg.version.clone()
+    };
+    let _ = fs::remove_file(&staged_deb);
+    install_res?;
 
-    let installed_version = query_dpkg_version(&deb_path).unwrap_or_else(|| pkg.version.clone());
     fs::write(&marker_path, format!("{actual_sha256}\n"))?;
     fs::write(
         cfg.state_dir.join(INSTALLED_VERSION_MARKER),
@@ -267,6 +274,31 @@ fn prune_old_cached_debs(cache_dir: &Path, arch: &str, keep: &Path) {
     }
 }
 
+fn stage_verified_deb(deb_path: &Path, state_dir: &Path, expected_sha256: &str) -> Result<PathBuf> {
+    let staged = state_dir.join(format!("install-{}.deb", std::process::id()));
+    let mut src = File::open(deb_path)
+        .with_context(|| format!("failed to open cached package {}", deb_path.display()))?;
+    let mut dst = File::create(&staged)
+        .with_context(|| format!("failed to create staged package {}", staged.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    dst.flush()?;
+    let staged_sha = hex::encode(hasher.finalize());
+    if let Err(err) = verify_digest(&staged_sha, expected_sha256) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(staged)
+}
+
 fn install_deb(deb_path: &Path) -> Result<()> {
     let status = Command::new("dpkg")
         .arg("-i")
@@ -374,6 +406,25 @@ mod tests {
         assert_eq!(id.len(), 32);
         assert_eq!(fs::read_to_string(&persisted).unwrap().trim(), id);
         assert_eq!(fs::read_to_string(&target).unwrap().trim(), id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stages_and_verifies_deb_in_state_dir() {
+        let dir = unique_temp_dir("stage");
+        let src = dir.join("cached.deb");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(&src, b"fake-deb-payload").unwrap();
+        let expected = sha256_file(&src).unwrap();
+
+        let staged = stage_verified_deb(&src, &state_dir, &expected).unwrap();
+        assert_eq!(staged.parent(), Some(state_dir.as_path()));
+        assert_eq!(fs::read(&staged).unwrap(), b"fake-deb-payload");
+
+        let bad = "0".repeat(64);
+        assert!(stage_verified_deb(&src, &state_dir, &bad).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

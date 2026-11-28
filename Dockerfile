@@ -85,11 +85,15 @@ SHELL ["/bin/sh", "-c"]
 RUN selkies-privileged-files restore && \
     rm -f /usr/bin/sudo-root && \
     sed -i '/^ubuntu[[:space:]]/d' /etc/sudoers && \
-    gpasswd -d ubuntu sudo >/dev/null 2>&1 || true && \
+    (gpasswd -d ubuntu sudo >/dev/null 2>&1 || true) && \
+    chown -h 0:0 / /usr /var /var/lib /var/cache /tmp && \
+    chmod 0755 / /usr /var /var/lib /var/cache && \
+    chmod 1777 /tmp && \
     chown -R -h 0:0 /bin /sbin /lib /usr/bin /usr/sbin /usr/libexec /usr/local /usr/lib /etc /var/lib/dpkg /var/cache/apt /opt && \
     if [ -d /lib64 ]; then chown -R -h 0:0 /lib64; fi && \
     mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
     chown -R 0:0 /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
+    chmod 0700 /var/lib/wechat-selkies && \
     chown -R 1000:1000 /etc/service && \
     chown 1000:1000 /config && \
     usermod -d /config ubuntu

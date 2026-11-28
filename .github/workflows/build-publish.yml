@@ -80,21 +80,31 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Assert no WeChat binary or data is baked into the image
+      - name: Assert no WeChat binary or data is baked into the image and root startup paths are hardened
         run: |
           docker run --rm --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
             set -eu
             test ! -e /usr/bin/wechat
             test ! -d /opt/wechat
             test ! -e /usr/share/icons/hicolor/128x128/apps/wechat.png
+            test ! -e /usr/bin/sudo-root
             /usr/local/bin/wechat-supervisor --version
             test -x /usr/local/bin/wechat-entrypoint
             test -r /etc/xdg/openbox/rc.xml
           '
+          docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
+            set -eu
+            for p in / /usr /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/wechat-selkies /bin/bash; do
+              if [ -w "${p}" ]; then
+                echo "Expected ${p} to be non-writable by UID 1000" >&2
+                exit 1
+              fi
+            done
+          '
 
       - name: Assert Pelorus refuses to start without authentication by default
         run: |
-          for case_name in no_password placeholder_passwd whitespace_token; do
+          for case_name in no_password placeholder_passwd whitespace_token nbsp_token; do
             case "${case_name}" in
               no_password)
                 extra_args=() ;;
@@ -102,6 +112,8 @@ jobs:
                 extra_args=(-e PASSWD=mypasswd) ;;
               whitespace_token)
                 extra_args=(-e "SELKIES_MASTER_TOKEN=   ") ;;
+              nbsp_token)
+                extra_args=(-e "SELKIES_MASTER_TOKEN=$(printf '\xc2\xa0')") ;;
             esac
             set +e
             output="$(docker run --rm --network none -e SELKIES_PELORUS=true "${extra_args[@]}" wechat-selkies-rev:ci-check 2>&1)"
@@ -111,7 +123,10 @@ jobs:
             echo "${output}"
             test "${rc}" -ne 0
             grep -Fq "SELKIES_PELORUS=true requires" <<< "${output}"
-            ! grep -Fq "[wechat-bootstrap]" <<< "${output}"
+            if grep -Fq "[wechat-bootstrap]" <<< "${output}"; then
+              echo "Unexpected bootstrap execution in case ${case_name}" >&2
+              exit 1
+            fi
           done
 
   publish:
