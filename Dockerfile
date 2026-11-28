@@ -89,11 +89,9 @@ RUN selkies-privileged-files restore && \
     chown -h 0:0 / /tmp && \
     chmod 0755 / && \
     chmod 1777 /tmp && \
-    for d in /root /bin /sbin /lib /lib64 /usr /etc /var /opt /home /srv /media /mnt; do \
-      if [ -e "${d}" ]; then chown -R -h 0:0 "${d}"; fi; \
-    done && \
-    chmod 0700 /root && \
     mkdir -p /config /etc/wechat-selkies /var/lib/wechat-selkies/staging /etc/xdg/openbox /etc/xdg/labwc && \
+    find / -xdev -user 1000 -not -path '/config' -not -path '/config/*' -not -path '/etc/service' -not -path '/etc/service/*' -exec chown -h 0:0 {} + && \
+    chmod 0700 /root && \
     chown -R 0:0 /etc/wechat-selkies /var/lib/wechat-selkies /etc/xdg/openbox /etc/xdg/labwc && \
     chmod 0755 /var/lib/wechat-selkies && \
     chmod 0700 /var/lib/wechat-selkies/staging && \

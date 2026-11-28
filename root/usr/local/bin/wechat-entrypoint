@@ -264,19 +264,21 @@ migrate_openbox_config() {
   if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
     /usr/bin/python3 -I -S - "${rc}" <<'PY'
 import os
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
 rc_path = sys.argv[1]
 try:
+    raw_text = open(rc_path, "r", encoding="utf-8").read()
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-    tree = ET.parse(rc_path, parser=parser)
-except ET.ParseError as exc:
+    root = ET.fromstring(raw_text, parser=parser)
+    tree = ET.ElementTree(root)
+except (OSError, UnicodeDecodeError, ET.ParseError) as exc:
     print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
     sys.exit(0)
 
-root = tree.getroot()
 ns = ""
 if root.tag.startswith("{"):
     ns = root.tag[1:].split("}", 1)[0]
@@ -342,13 +344,25 @@ if not has_popup_rule:
 if not changed:
     sys.exit(0)
 
+root_local = root.tag.split("}", 1)[-1]
+m_open = re.search(rf"<(?:[A-Za-z_][\w.-]*:)?{re.escape(root_local)}\b", raw_text)
+m_close = None
+for m in re.finditer(rf"</(?:[A-Za-z_][\w.-]*:)?{re.escape(root_local)}\s*>", raw_text):
+    m_close = m
+prolog = raw_text[: m_open.start()] if m_open else '<?xml version="1.0" encoding="UTF-8"?>\n'
+epilog = raw_text[m_close.end() :] if m_close else "\n"
+if not epilog.endswith("\n"):
+    epilog += "\n"
+
 ET.indent(tree, space="  ")
+serialized = ET.tostring(root, encoding="unicode")
+output = (prolog + serialized + epilog).encode("utf-8")
+
 parent = os.path.dirname(rc_path)
 fd, tmp_path = tempfile.mkstemp(prefix=".rc.xml.", dir=parent)
 try:
     with os.fdopen(fd, "wb") as handle:
-        tree.write(handle, encoding="utf-8", xml_declaration=True)
-        handle.write(b"\n")
+        handle.write(output)
     os.chmod(tmp_path, os.stat(rc_path).st_mode & 0o777)
     os.replace(tmp_path, rc_path)
 except Exception:

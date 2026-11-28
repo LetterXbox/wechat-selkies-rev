@@ -18,6 +18,7 @@ use crate::manifest::{
 const INSTALLED_MARKER: &str = "installed.sha256";
 const INSTALLED_VERSION_MARKER: &str = "installed.version";
 const MACHINE_ID_FILE: &str = "machine-id";
+const MAX_DEB_BYTES: u64 = 1024 * 1024 * 1024;
 
 struct PinnedDir {
     fd: RawFd,
@@ -260,6 +261,9 @@ pub fn run_bootstrap(cfg: &BootstrapConfig) -> Result<()> {
 
     let is_root = unsafe { libc::geteuid() } == 0;
     let cache_dir = PinnedDir::open_or_create_walk(&cfg.cache_dir, 0o700, false)?;
+    if is_root {
+        cache_dir.verify_root_owned_unwritable(&cfg.cache_dir)?;
+    }
     let state_dir = PinnedDir::open_or_create_walk(&cfg.state_dir, 0o755, is_root)?;
 
     if let Err(err) = ensure_persistent_machine_id_in_dir(
@@ -513,25 +517,37 @@ fn stage_reader_to_verified_deb(
     staging_pinned.unlink(&staged_name);
     let mut dst = staging_pinned.create_exclusive_file(&staged_name, 0o600)?;
     let staged = staging_dir.join(&staged_name);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 128 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let copy_and_verify = (|| -> Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 128 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_DEB_BYTES {
+                bail!("cached package exceeds maximum allowed size ({MAX_DEB_BYTES} bytes)");
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])?;
         }
-        hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n])?;
-    }
-    dst.flush()?;
-    let actual = hex::encode(hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        if let Err(err) = verify_digest(&actual, expected) {
+        dst.flush()?;
+        let actual = hex::encode(hasher.finalize());
+        if let Some(expected) = expected_sha256 {
+            verify_digest(&actual, expected)?;
+        }
+        Ok(actual)
+    })();
+    match copy_and_verify {
+        Ok(actual) => Ok((staged, actual)),
+        Err(err) => {
+            drop(dst);
             staging_pinned.unlink(&staged_name);
-            return Err(err);
+            Err(err)
         }
     }
-    Ok((staged, actual))
 }
 
 fn download_and_hash_in_dir(url: &str, dir: &PinnedDir, tmp_name: &str) -> Result<String> {
