@@ -2,7 +2,15 @@
 set -eu
 
 if [ "${WECHAT_SHOW_TRAY:-true}" = "true" ] && [ "${XDG_SESSION_TYPE:-x11}" != "wayland" ] && command -v stalonetray >/dev/null 2>&1; then
-  stalonetray --dockapp-mode simple >/dev/null 2>&1 &
+  stalonetray \
+    --dockapp-mode none \
+    --window-type utility \
+    --window-layer bottom \
+    --window-strut none \
+    --decorations none \
+    --skip-taskbar \
+    --sticky \
+    --geometry 1x1+0+0 >/dev/null 2>&1 &
 fi
 
 exec /usr/local/bin/wechat-supervisor run

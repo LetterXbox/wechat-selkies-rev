@@ -238,6 +238,7 @@ migrate_openbox_config() {
   local ob_dir="/config/.config/openbox"
   local rc="${ob_dir}/rc.xml"
   local legacy_autostart_sha="28f7897b80afbc297002e9b6bf8c726eb291b710c7b0763275383a69f78bb4c5"
+  local prev_autostart_sha="9269a5187bd2fec368671193b2b3395d6d9d49baeac42e6b51cc5fde41a7531a"
   local legacy_menu_sha="6b96c740469210f296701948d49a3b567e319f8b14ea627b843bb9f8fd675565"
 
   if [[ ! -d "${ob_dir}" ]]; then
@@ -248,7 +249,7 @@ migrate_openbox_config() {
     local cur_autostart_sha cur_autostart_trimmed
     cur_autostart_sha="$(sha256sum "${ob_dir}/autostart" | awk '{print $1}')"
     cur_autostart_trimmed="$(/usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read().strip())' "${ob_dir}/autostart")"
-    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
+    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_sha}" == "${prev_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
       cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
       chmod 0755 "${ob_dir}/autostart"
     fi
@@ -323,7 +324,7 @@ def normalize_to_utf8(data: bytes) -> bytes:
 
 try:
     work_bytes = normalize_to_utf8(raw_bytes)
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
     root = ET.fromstring(work_bytes, parser=parser)
     tree = ET.ElementTree(root)
 except (LookupError, UnicodeDecodeError, ET.ParseError) as exc:
@@ -430,6 +431,25 @@ def is_generic_utility_rule(el: ET.Element) -> bool:
     )
 
 
+def is_exact_stalonetray_rule(el: ET.Element) -> bool:
+    if not is_rule_element(el):
+        return False
+    cls = get_attr_ci(el, "class")
+    name = get_attr_ci(el, "name")
+    title = get_attr_ci(el, "title")
+    wtype = get_attr_ci(el, "type")
+    if wtype is not None and wtype.lower() != "utility":
+        return False
+    cls_exact = cls is not None and cls.lower() == "stalonetray"
+    name_exact = name is not None and name.lower() == "stalonetray"
+    if not (cls_exact or name_exact):
+        return False
+    for val in (cls, name, title):
+        if val is not None and not is_all_stars(val) and val.lower() != "stalonetray":
+            return False
+    return True
+
+
 def has_no_setting(el: ET.Element, tag: str) -> bool:
     child = find_child_ci(el, tag)
     return child is not None and (child.text or "").strip().lower() in ("no", "false", "0")
@@ -486,6 +506,7 @@ def insert_scoped_rule(
     winner: ET.Element | None,
     attrs: dict[str, str],
     overrides: list[tuple[str, str]],
+    extra_children: list[ET.Element] | None = None,
 ) -> None:
     global first_apps
     if container is not None:
@@ -498,7 +519,10 @@ def insert_scoped_rule(
         target = first_apps
     tag = qname("windowRule") if target is first_win_rules else qname("application")
     rule = ET.Element(tag, attrs)
-    override_names = {name.lower() for name, _ in overrides}
+    extra_children = extra_children or []
+    override_names = {name.lower() for name, _ in overrides} | {
+        local_name(child.tag).lower() for child in extra_children
+    }
     if winner is not None:
         for child in winner:
             if local_name(child.tag).lower() not in override_names:
@@ -506,6 +530,8 @@ def insert_scoped_rule(
     for name, value in overrides:
         sub = ET.SubElement(rule, qname(name))
         sub.text = value
+    for child in extra_children:
+        rule.append(copy.deepcopy(child))
     target.insert(idx if idx is not None else len(target), rule)
 
 
@@ -521,6 +547,42 @@ if tray_winner is None or is_catchall_rule(tray_winner):
         tray_winner,
         {"class": "stalonetray", "type": "dock"},
         [("maximized", "no")],
+    )
+    changed = True
+
+tray_util_box, tray_util_idx, tray_util_winner = first_matching_rule(
+    first_apps, first_win_rules, "stalonetray", "stalonetray", "stalonetray", "utility"
+)
+tray_util_defaults = [
+    ("decor", "no"),
+    ("focus", "no"),
+    ("layer", "below"),
+    ("maximized", "no"),
+    ("skip_taskbar", "yes"),
+]
+tray_pos = ET.Element(qname("position"), {"force": "yes"})
+ET.SubElement(tray_pos, qname("x")).text = "0"
+ET.SubElement(tray_pos, qname("y")).text = "0"
+if tray_util_winner is not None and is_exact_stalonetray_rule(tray_util_winner):
+    for name, value in tray_util_defaults:
+        if find_child_ci(tray_util_winner, name) is None:
+            sub = ET.SubElement(tray_util_winner, qname(name))
+            sub.text = value
+            changed = True
+    if find_child_ci(tray_util_winner, "position") is None:
+        tray_util_winner.append(copy.deepcopy(tray_pos))
+        changed = True
+else:
+    tray_util_overrides = list(tray_util_defaults)
+    if tray_util_winner is not None:
+        tray_util_overrides.extend([("fullscreen", "no"), ("iconic", "no")])
+    insert_scoped_rule(
+        tray_util_box,
+        tray_util_idx,
+        tray_util_winner,
+        {"class": "stalonetray", "type": "utility"},
+        tray_util_overrides,
+        [tray_pos],
     )
     changed = True
 
