@@ -12,7 +12,7 @@
       </action>
     </item>
     <separator />
-    <item label="Reconfigure Openbox">
+    <item label="Reconfigure Window Manager">
       <action name="Reconfigure" />
     </item>
   </menu>

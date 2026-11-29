@@ -7,12 +7,14 @@ on:
     paths-ignore:
       - "README.md"
       - "docs/**"
+      - "skills/**"
       - "LICENSE"
   pull_request:
     branches: ["main"]
     paths-ignore:
       - "README.md"
       - "docs/**"
+      - "skills/**"
       - "LICENSE"
   workflow_dispatch:
 
@@ -23,6 +25,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  SELKIES_BASE_TAG: ghcr.io/selkies-project/selkies/base:main-debiantrixie
 
 jobs:
   rust-check:
@@ -50,10 +53,20 @@ jobs:
     name: Build amd64 image and verify zero Tencent binaries
     runs-on: ubuntu-latest
     needs: rust-check
+    outputs:
+      base_image: ${{ steps.resolve-base.outputs.base_image }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
+
+      - name: Resolve Selkies base image digest once for this workflow run
+        id: resolve-base
+        run: |
+          base_repo="${SELKIES_BASE_TAG%:*}"
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${SELKIES_BASE_TAG}" | tr -d '"')"
+          test -n "${digest}"
+          echo "base_image=${base_repo}@${digest}" >> "${GITHUB_OUTPUT}"
 
       - uses: docker/build-push-action@v7
         with:
@@ -62,19 +75,68 @@ jobs:
           load: true
           tags: wechat-selkies-rev:ci-check
           build-args: |
+            SELKIES_BASE_IMAGE=${{ steps.resolve-base.outputs.base_image }}
             INSTALL_WECHAT_AT_BUILD=false
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Assert no WeChat binary or data is baked into the image
+      - name: Assert no WeChat binary or data is baked into the image and root startup paths are hardened
         run: |
           docker run --rm --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
             set -eu
             test ! -e /usr/bin/wechat
             test ! -d /opt/wechat
             test ! -e /usr/share/icons/hicolor/128x128/apps/wechat.png
+            test ! -e /usr/bin/sudo-root
             /usr/local/bin/wechat-supervisor --version
+            test -x /usr/local/bin/wechat-entrypoint
+            test -r /etc/xdg/openbox/rc.xml
           '
+          docker run --rm --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
+            set -eu
+            leaked="$(find / -xdev -user 1000 -not -path "/config" -not -path "/config/*" -not -path "/etc/service" -not -path "/etc/service/*" | head -n 20)"
+            if [ -n "${leaked}" ]; then
+              echo "Unexpected UID 1000 ownership outside /config and /etc/service:" >&2
+              echo "${leaked}" >&2
+              exit 1
+            fi
+          '
+          docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
+            set -eu
+            for p in / /root /usr /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/apt /var/lib/apt/lists /var/lib/dbus /var/lib/dpkg /var/lib/wechat-selkies /bin/bash; do
+              if [ -w "${p}" ]; then
+                echo "Expected ${p} to be non-writable by UID 1000" >&2
+                exit 1
+              fi
+            done
+          '
+
+      - name: Assert Pelorus refuses to start without authentication by default
+        run: |
+          for case_name in no_password placeholder_passwd whitespace_token nbsp_token; do
+            case "${case_name}" in
+              no_password)
+                extra_args=() ;;
+              placeholder_passwd)
+                extra_args=(-e PASSWD=mypasswd) ;;
+              whitespace_token)
+                extra_args=(-e "SELKIES_MASTER_TOKEN=   ") ;;
+              nbsp_token)
+                extra_args=(-e "SELKIES_MASTER_TOKEN=$(printf '\xc2\xa0')") ;;
+            esac
+            set +e
+            output="$(docker run --rm --network none -e SELKIES_PELORUS=true "${extra_args[@]}" wechat-selkies-rev:ci-check 2>&1)"
+            rc=$?
+            set -e
+            echo "=== Pelorus guard case: ${case_name} (rc=${rc}) ==="
+            echo "${output}"
+            test "${rc}" -ne 0
+            grep -Fq "SELKIES_PELORUS=true requires" <<< "${output}"
+            if grep -Fq "[wechat-bootstrap]" <<< "${output}"; then
+              echo "Unexpected bootstrap execution in case ${case_name}" >&2
+              exit 1
+            fi
+          done
 
   publish:
     name: Publish multi-arch GHCR image
@@ -113,6 +175,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
+            SELKIES_BASE_IMAGE=${{ needs.verify-tos-image.outputs.base_image }}
             INSTALL_WECHAT_AT_BUILD=false
           cache-from: type=gha
           cache-to: type=gha,mode=max

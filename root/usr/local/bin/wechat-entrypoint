@@ -1,0 +1,746 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /
+
+if (( EUID == 0 )); then
+  export HOME="/root"
+  unset XDG_CONFIG_HOME DPKG_ADMINDIR APT_CONFIG
+fi
+
+fail() {
+  echo "[wechat-entrypoint] Error: $*" >&2
+  exit 1
+}
+
+# Strip Unicode whitespace via stdin so credentials never appear in process argv.
+trim_ws() {
+  printf '%s' "${1:-}" | /usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(sys.stdin.read().strip())'
+}
+
+setting_value() {
+  local value="${1%%|*}"
+  trim_ws "${value}"
+}
+
+is_true() {
+  local value
+  value="$(setting_value "${1:-}")"
+  value="${value,,}"
+  [[ "${value}" == "true" || "${value}" == "1" ]]
+}
+
+# Remove the base image placeholder password so it is never silently active.
+if [[ "$(trim_ws "${PASSWD:-}")" == "mypasswd" ]]; then
+  unset PASSWD
+fi
+
+# Match Selkies's settings parser, which treats whitespace-only overrides as unset.
+for var in PASSWORD SELKIES_BASIC_AUTH_PASSWORD PASSWD SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD SELKIES_MASTER_TOKEN SELKIES_ENABLE_BASIC_AUTH; do
+  if [[ -z "$(trim_ws "${!var:-}")" ]]; then
+    unset "${var}"
+  fi
+done
+
+if [[ -n "${FILE__PASSWORD:-}" && -z "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  export SELKIES_BASIC_AUTH_PASSWORD_FILE="${FILE__PASSWORD}"
+fi
+
+if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  if [[ ! -f "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" || ! -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" ]]; then
+    fail "Cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
+  fi
+  if ! /usr/bin/python3 -I -S -c '
+import sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    text = f.read().replace("\r", "").replace("\n", "")
+sys.exit(0 if text.strip() else 1)
+' "${SELKIES_BASIC_AUTH_PASSWORD_FILE}"; then
+    fail "SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE}) is empty."
+  fi
+fi
+
+if (( EUID == 0 )) && [[ -n "${TZ:-}" && -e "/usr/share/zoneinfo/${TZ}" ]]; then
+  ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null || true
+  printf '%s\n' "${TZ}" > /etc/timezone 2>/dev/null || true
+fi
+
+has_basic_password="false"
+if [[ -n "$(trim_ws "${SELKIES_BASIC_AUTH_PASSWORD:-}")" || -n "$(trim_ws "${PASSWORD:-}")" || -n "$(trim_ws "${PASSWD:-}")" || -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+  has_basic_password="true"
+fi
+
+if [[ -z "${SELKIES_ENABLE_BASIC_AUTH:-}" ]]; then
+  if [[ "${has_basic_password}" == "true" ]]; then
+    export SELKIES_ENABLE_BASIC_AUTH="true"
+  else
+    export SELKIES_ENABLE_BASIC_AUTH="false"
+  fi
+fi
+
+export SELKIES_BASIC_AUTH_USER="${SELKIES_BASIC_AUTH_USER:-${CUSTOM_USER:-abc}}"
+
+if is_true "${SELKIES_PELORUS:-false}"; then
+  has_pelorus_auth="false"
+  if [[ -n "$(trim_ws "${SELKIES_MASTER_TOKEN:-}")" ]]; then
+    has_pelorus_auth="true"
+  elif is_true "${SELKIES_ENABLE_BASIC_AUTH:-false}" && [[ "${has_basic_password}" == "true" ]]; then
+    has_pelorus_auth="true"
+  fi
+
+  if [[ "${has_pelorus_auth}" != "true" ]]; then
+    if is_true "${WECHAT_PELORUS_ALLOW_UNAUTHENTICATED:-false}"; then
+      echo "[wechat-entrypoint] Warning: SELKIES_PELORUS=true without container authentication (WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true). Bind ports to loopback or an authenticated proxy network only." >&2
+    else
+      fail "SELKIES_PELORUS=true requires PASSWORD / SELKIES_BASIC_AUTH_PASSWORD_FILE (or SELKIES_MASTER_TOKEN). If this container is strictly bound to loopback or an isolated reverse-proxy network behind external SSO, set WECHAT_PELORUS_ALLOW_UNAUTHENTICATED=true explicitly."
+    fi
+  fi
+fi
+
+export SELKIES_PORT="${SELKIES_PORT:-${CUSTOM_PORT:-3000}}"
+export SELKIES_HTTPS_PORT="${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}"
+export SELKIES_ENABLE_HTTPS="${SELKIES_ENABLE_HTTPS:-false}"
+export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-WeChat}}"
+export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON="${QT_LINUX_ACCESSIBILITY_ALWAYS_ON:-1}"
+
+# Force software rendering in Xvfb while leaving DRI_NODE intact for VA-API encoding.
+if is_true "${DISABLE_DRI3:-false}"; then
+  export SELKIES_RENDER_DRI="/nonexistent/dri3-disabled"
+  unset DRINODE
+fi
+
+if is_true "${NO_GAMEPAD:-false}"; then
+  export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-false|locked}"
+  export SELKIES_GAMEPAD_ON_START="${SELKIES_GAMEPAD_ON_START:-false}"
+  export SELKIES_UI_SIDEBAR_SHOW_GAMEPADS="${SELKIES_UI_SIDEBAR_SHOW_GAMEPADS:-false}"
+  export SELKIES_UI_SIDEBAR_SHOW_GAMING_MODE="${SELKIES_UI_SIDEBAR_SHOW_GAMING_MODE:-false}"
+fi
+
+prepare_secure_dir() {
+  local target="$1"
+  local owner_uid="$2"
+  local owner_gid="$3"
+  local mode_oct="$4"
+  local sanitize_files="${5:-false}"
+  local require_root_ancestors="${6:-false}"
+  local allow_unlink_leaf_symlink="${7:-false}"
+  /usr/bin/python3 -I -S - "${target}" "${owner_uid}" "${owner_gid}" "${mode_oct}" "${sanitize_files}" "${require_root_ancestors}" "${allow_unlink_leaf_symlink}" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+raw_path = sys.argv[1]
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+mode = int(sys.argv[4], 8)
+sanitize_files = sys.argv[5] == "true"
+require_root_ancestors = sys.argv[6] == "true"
+allow_unlink_leaf_symlink = sys.argv[7] == "true"
+
+if not os.path.isabs(raw_path):
+    sys.exit(f"path must be absolute: {raw_path}")
+if ".." in raw_path.split("/"):
+    sys.exit(f"refusing parent-traversal component in path: {raw_path}")
+
+parts = [p for p in raw_path.split("/") if p and p != "."]
+if not parts:
+    sys.exit(f"refusing protected directory as target: {raw_path}")
+
+path = "/" + "/".join(parts)
+PROTECTED_PATHS = ("/", "/config", "/tmp", "/etc", "/usr", "/var", "/root", "/bin", "/sbin", "/lib")
+if path in PROTECTED_PATHS:
+    sys.exit(f"refusing protected directory as target: {raw_path}")
+
+protected_ids = set()
+for p in PROTECTED_PATHS:
+    try:
+        pst = os.stat(p)
+        protected_ids.add((pst.st_dev, pst.st_ino))
+    except FileNotFoundError:
+        pass
+
+
+def open_dir_nofollow(name: str, dir_fd: int) -> int:
+    return os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
+
+
+def is_bootstrap_entry(name: str) -> bool:
+    return (
+        name == "machine-id"
+        or name.startswith(".machine-id.")
+        or (name.startswith("wechat-") and name.endswith(".deb"))
+        or (name.startswith(".wechat-") and name.endswith(".part"))
+        or (name.startswith("install-") and name.endswith(".deb"))
+    )
+
+
+# Walk every component strictly relative to pinned directory FDs (no pathname re-resolution).
+cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+try:
+    if require_root_ancestors:
+        rst = os.fstat(cur_fd)
+        if rst.st_uid != 0 or (rst.st_mode & 0o022) != 0:
+            sys.exit("refusing untrusted root directory /")
+
+    for idx, part in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        try:
+            st = os.lstat(part, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.mkdir(part, mode if is_leaf else 0o755, dir_fd=cur_fd)
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                if is_leaf and allow_unlink_leaf_symlink and not require_root_ancestors:
+                    os.unlink(part, dir_fd=cur_fd)
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                else:
+                    sys.exit(f"refusing symlink component {part!r} in {raw_path}")
+            elif not stat.S_ISDIR(st.st_mode):
+                sys.exit(f"refusing non-directory component {part!r} in {raw_path}")
+            elif require_root_ancestors and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
+                sys.exit(f"refusing untrusted component {part!r} in {raw_path}")
+
+        next_fd = open_dir_nofollow(part, cur_fd)
+        os.close(cur_fd)
+        cur_fd = next_fd
+
+        fst = os.fstat(cur_fd)
+        if require_root_ancestors and (fst.st_uid != 0 or (fst.st_mode & 0o022) != 0):
+            sys.exit(f"refusing untrusted directory descriptor for {part!r} in {raw_path}")
+
+    fst = os.fstat(cur_fd)
+    if (fst.st_dev, fst.st_ino) in protected_ids:
+        sys.exit(f"refusing protected directory identity: {raw_path}")
+
+    os.fchown(cur_fd, uid, gid)
+    os.fchmod(cur_fd, mode)
+    if sanitize_files:
+        for entry in os.listdir(cur_fd):
+            if not is_bootstrap_entry(entry):
+                continue
+            est = os.lstat(entry, dir_fd=cur_fd)
+            if stat.S_ISREG(est.st_mode):
+                os.chown(entry, uid, gid, dir_fd=cur_fd, follow_symlinks=False)
+            elif not stat.S_ISDIR(est.st_mode):
+                os.unlink(entry, dir_fd=cur_fd)
+finally:
+    os.close(cur_fd)
+PY
+}
+
+migrate_openbox_config() {
+  local ob_dir="/config/.config/openbox"
+  local rc="${ob_dir}/rc.xml"
+  local legacy_autostart_sha="28f7897b80afbc297002e9b6bf8c726eb291b710c7b0763275383a69f78bb4c5"
+  local legacy_menu_sha="6b96c740469210f296701948d49a3b567e319f8b14ea627b843bb9f8fd675565"
+
+  if [[ ! -d "${ob_dir}" ]]; then
+    return 0
+  fi
+
+  if [[ -f "${ob_dir}/autostart" && ! -L "${ob_dir}/autostart" ]]; then
+    local cur_autostart_sha cur_autostart_trimmed
+    cur_autostart_sha="$(sha256sum "${ob_dir}/autostart" | awk '{print $1}')"
+    cur_autostart_trimmed="$(/usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read().strip())' "${ob_dir}/autostart")"
+    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
+      cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
+      chmod 0755 "${ob_dir}/autostart"
+    fi
+  fi
+
+  if [[ -f "${ob_dir}/menu.xml" && ! -L "${ob_dir}/menu.xml" ]]; then
+    local cur_menu_sha
+    cur_menu_sha="$(sha256sum "${ob_dir}/menu.xml" | awk '{print $1}')"
+    if [[ "${cur_menu_sha}" == "${legacy_menu_sha}" ]]; then
+      cp /etc/xdg/openbox/menu.xml "${ob_dir}/menu.xml"
+      chmod 0644 "${ob_dir}/menu.xml"
+    fi
+  fi
+
+  if [[ -f "${rc}" && ! -L "${rc}" && -w "${rc}" ]]; then
+    /usr/bin/python3 -I -S - "${rc}" <<'PY'
+import codecs
+import copy
+import os
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+
+rc_path = sys.argv[1]
+try:
+    raw_bytes = open(rc_path, "rb").read()
+except OSError as exc:
+    print(f"[wechat-entrypoint] Warning: could not read {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+
+def normalize_to_utf8(data: bytes) -> bytes:
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        text = data.decode("utf-32")
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = data.decode("utf-16")
+    elif data.startswith(codecs.BOM_UTF8):
+        text = data[len(codecs.BOM_UTF8) :].decode("utf-8")
+    elif data.startswith(b"\x00\x00\x00\x3c") or (len(data) >= 4 and data[:3] == b"\x00\x00\x00" and data[3:4] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-32-be")
+    elif data.startswith(b"\x3c\x00\x00\x00") or (len(data) >= 4 and data[1:4] == b"\x00\x00\x00" and data[:1] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-32-le")
+    elif data.startswith(b"\x00\x3c") or (len(data) >= 2 and data[0] == 0 and data[1:2] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-16-be")
+    elif data.startswith(b"\x3c\x00") or (len(data) >= 2 and data[1] == 0 and data[:1] in (b"<", b" ", b"\t", b"\r", b"\n")):
+        text = data.decode("utf-16-le")
+    else:
+        decl = re.match(
+            rb'^(<\?xml[ \t\r\n]+[^>]*?[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*)(["\'])([^"\']+)\2',
+            data,
+            flags=re.IGNORECASE,
+        )
+        if decl:
+            declared = decl.group(3).decode("ascii", errors="ignore").strip()
+            canonical = codecs.lookup(declared).name
+            if canonical == "utf-8":
+                return data
+            text = data.decode(declared)
+        else:
+            return data
+    text = re.sub(
+        r'^(<\?xml[ \t\r\n]+[^>]*?[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*)(["\'])([^"\']+)\2',
+        r'\1\2UTF-8\2',
+        text,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    return text.encode("utf-8")
+
+
+try:
+    work_bytes = normalize_to_utf8(raw_bytes)
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.fromstring(work_bytes, parser=parser)
+    tree = ET.ElementTree(root)
+except (LookupError, UnicodeDecodeError, ET.ParseError) as exc:
+    print(f"[wechat-entrypoint] Warning: could not parse {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+ns = ""
+if root.tag.startswith("{"):
+    ns = root.tag[1:].split("}", 1)[0]
+    ET.register_namespace("", ns)
+
+
+def qname(local: str) -> str:
+    return f"{{{ns}}}{local}" if ns else local
+
+
+def local_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if tag.startswith("{"):
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def tag_eq(el: ET.Element, name: str) -> bool:
+    return local_name(el.tag).lower() == name.lower()
+
+
+def get_attr_ci(el: ET.Element, name: str):
+    target = name.lower()
+    for key, val in el.attrib.items():
+        if local_name(key).lower() == target:
+            return val
+    return None
+
+
+def find_child_ci(el: ET.Element, name: str):
+    for child in el:
+        if tag_eq(child, name):
+            return child
+    return None
+
+
+def find_all_ci(el: ET.Element, name: str) -> list[ET.Element]:
+    return [child for child in el if tag_eq(child, name)]
+
+
+def glob_match(pattern: str, value: str) -> bool:
+    p = pattern.lower()
+    v = value.lower()
+    pi = vi = 0
+    star_p = star_v = -1
+    while vi < len(v):
+        if pi < len(p) and (p[pi] == "?" or p[pi] == v[vi]):
+            pi += 1
+            vi += 1
+        elif pi < len(p) and p[pi] == "*":
+            star_p = pi
+            star_v = vi
+            pi += 1
+        elif star_p != -1:
+            pi = star_p + 1
+            star_v += 1
+            vi = star_v
+        else:
+            return False
+    while pi < len(p) and p[pi] == "*":
+        pi += 1
+    return pi == len(p)
+
+
+def is_rule_element(el: ET.Element) -> bool:
+    return tag_eq(el, "application") or tag_eq(el, "windowRule")
+
+
+def rule_matches(el: ET.Element, instance: str, cls: str, title: str, wtype: str) -> bool:
+    if not is_rule_element(el):
+        return False
+    for attr, val in (("name", instance), ("class", cls), ("title", title)):
+        pat = get_attr_ci(el, attr)
+        if pat is not None and not glob_match(pat, val):
+            return False
+    t = get_attr_ci(el, "type")
+    if t is not None and t.lower() != wtype.lower():
+        return False
+    return True
+
+
+def is_all_stars(pat) -> bool:
+    return pat is None or (len(pat) > 0 and all(ch == "*" for ch in pat))
+
+
+def is_catchall_rule(el: ET.Element) -> bool:
+    if not is_rule_element(el) or get_attr_ci(el, "type") is not None:
+        return False
+    return all(is_all_stars(get_attr_ci(el, k)) for k in ("class", "name", "title"))
+
+
+def is_generic_utility_rule(el: ET.Element) -> bool:
+    return (
+        is_rule_element(el)
+        and (get_attr_ci(el, "type") or "").lower() == "utility"
+        and all(is_all_stars(get_attr_ci(el, k)) for k in ("class", "name", "title"))
+    )
+
+
+def has_no_setting(el: ET.Element, tag: str) -> bool:
+    child = find_child_ci(el, tag)
+    return child is not None and (child.text or "").strip().lower() in ("no", "false", "0")
+
+
+def first_matching_rule(
+    apps: ET.Element | None,
+    win_rules: ET.Element | None,
+    instance: str,
+    cls: str,
+    title: str,
+    wtype: str,
+):
+    if apps is not None:
+        for idx, el in enumerate(apps):
+            if tag_eq(el, "application") and rule_matches(el, instance, cls, title, wtype):
+                return apps, idx, el
+    if win_rules is not None:
+        for idx, el in enumerate(win_rules):
+            if tag_eq(el, "windowRule") and rule_matches(el, instance, cls, title, wtype):
+                return win_rules, idx, el
+    return None, None, None
+
+
+changed = False
+
+dock = find_child_ci(root, "dock")
+if dock is not None:
+    pos = find_child_ci(dock, "position")
+    if pos is not None and (pos.text or "").strip() != "TopLeft":
+        pos.text = "TopLeft"
+        changed = True
+    no_strut = find_child_ci(dock, "noStrut")
+    if no_strut is not None and (no_strut.text or "").strip().lower() == "no":
+        no_strut.text = "yes"
+        changed = True
+
+# selkies-wm reads only the first <applications> block (followed by the first <windowRules> block).
+app_blocks = find_all_ci(root, "applications")
+first_apps = app_blocks[0] if app_blocks else None
+if len(app_blocks) > 1:
+    for extra in app_blocks[1:]:
+        for child in list(extra):
+            first_apps.append(child)
+        root.remove(extra)
+    changed = True
+
+first_win_rules = find_child_ci(root, "windowRules")
+
+
+def insert_scoped_rule(
+    container: ET.Element | None,
+    idx: int | None,
+    winner: ET.Element | None,
+    attrs: dict[str, str],
+    overrides: list[tuple[str, str]],
+) -> None:
+    global first_apps
+    if container is not None:
+        target = container
+    elif first_win_rules is not None:
+        target = first_win_rules
+    else:
+        if first_apps is None:
+            first_apps = ET.SubElement(root, qname("applications"))
+        target = first_apps
+    tag = qname("windowRule") if target is first_win_rules else qname("application")
+    rule = ET.Element(tag, attrs)
+    override_names = {name.lower() for name, _ in overrides}
+    if winner is not None:
+        for child in winner:
+            if local_name(child.tag).lower() not in override_names:
+                rule.append(copy.deepcopy(child))
+    for name, value in overrides:
+        sub = ET.SubElement(rule, qname(name))
+        sub.text = value
+    target.insert(idx if idx is not None else len(target), rule)
+
+
+# selkies-wm evaluates rules first-match-wins across <applications> then <windowRules>;
+# insert narrowly scoped rules ahead of any winning catch-all without reordering operator rules.
+tray_box, tray_idx, tray_winner = first_matching_rule(
+    first_apps, first_win_rules, "stalonetray", "stalonetray", "stalonetray", "dock"
+)
+if tray_winner is None or is_catchall_rule(tray_winner):
+    insert_scoped_rule(
+        tray_box,
+        tray_idx,
+        tray_winner,
+        {"class": "stalonetray", "type": "dock"},
+        [("maximized", "no")],
+    )
+    changed = True
+
+wechat_box, wechat_idx, wechat_winner = first_matching_rule(
+    first_apps, first_win_rules, "wechat", "wechat", "Weixin", "normal"
+)
+if wechat_winner is not None and is_catchall_rule(wechat_winner):
+    insert_scoped_rule(
+        wechat_box,
+        wechat_idx,
+        wechat_winner,
+        {"class": "wechat"},
+        [("maximized", "no")],
+    )
+    changed = True
+
+popup_box, popup_idx, popup_winner = first_matching_rule(
+    first_apps, first_win_rules, "wechat", "wechat", "wechat", "utility"
+)
+popup_ok = popup_winner is not None and (
+    (
+        has_no_setting(popup_winner, "focus")
+        and has_no_setting(popup_winner, "maximized")
+    )
+    or (
+        (get_attr_ci(popup_winner, "type") or "").lower() == "utility"
+        and not is_generic_utility_rule(popup_winner)
+    )
+)
+if not popup_ok:
+    insert_scoped_rule(
+        popup_box,
+        popup_idx,
+        popup_winner,
+        {"class": "wechat", "type": "utility", "title": "wechat"},
+        [("focus", "no"), ("maximized", "no")],
+    )
+    changed = True
+
+if not changed:
+    sys.exit(0)
+
+# Locate root element boundaries via expat so comments containing tag text and self-closing roots work.
+root_start = None
+root_end_after = None
+depth = 0
+ep = expat.ParserCreate()
+
+
+def on_start(_name, _attrs):
+    global depth, root_start
+    if depth == 0 and root_start is None:
+        root_start = ep.CurrentByteIndex
+    depth += 1
+
+
+def on_end(_name):
+    global depth, root_end_after
+    depth -= 1
+    if depth == 0:
+        end_pos = ep.CurrentByteIndex
+        if work_bytes[end_pos : end_pos + 2] == b"</":
+            gt = work_bytes.find(b">", end_pos)
+            if gt != -1:
+                root_end_after = gt + 1
+        else:
+            root_end_after = end_pos
+
+
+ep.StartElementHandler = on_start
+ep.EndElementHandler = on_end
+try:
+    ep.Parse(work_bytes, True)
+except expat.ExpatError as exc:
+    print(f"[wechat-entrypoint] Warning: could not locate XML boundaries in {rc_path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+prolog = work_bytes[:root_start] if root_start is not None else b'<?xml version="1.0" encoding="UTF-8"?>\n'
+epilog = work_bytes[root_end_after:] if root_end_after is not None else b"\n"
+if not epilog.endswith(b"\n"):
+    epilog += b"\n"
+
+ET.indent(tree, space="  ")
+output = prolog + ET.tostring(root, encoding="utf-8") + epilog
+
+# Validate serialized XML before replacing the operator's file.
+try:
+    ET.fromstring(output)
+except ET.ParseError as exc:
+    print(f"[wechat-entrypoint] Warning: migrated XML failed validation, leaving {rc_path} unchanged: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+parent = os.path.dirname(rc_path)
+fd, tmp_path = tempfile.mkstemp(prefix=".rc.xml.", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(output)
+    os.chmod(tmp_path, os.stat(rc_path).st_mode & 0o777)
+    os.replace(tmp_path, rc_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+PY
+  fi
+}
+
+select_wechat_icon() {
+  if [[ -n "${SELKIES_UI_ICON:-}" ]]; then
+    return 0
+  fi
+  for candidate in \
+    /usr/share/icons/hicolor/512x512/apps/wechat.png \
+    /usr/share/icons/hicolor/256x256/apps/wechat.png \
+    /usr/share/icons/hicolor/128x128/apps/wechat.png; do
+    if [[ -r "${candidate}" ]]; then
+      export SELKIES_UI_ICON="${candidate}"
+      return 0
+    fi
+  done
+}
+
+verify_profile_access() {
+  for path in /config /config/.config /config/.config/openbox /config/.local /config/.xwechat /config/xwechat_files; do
+    if [[ -e "${path}" || -L "${path}" ]]; then
+      if [[ ! -d "${path}" || ! -r "${path}" || ! -w "${path}" || ! -x "${path}" ]]; then
+        echo "[wechat-entrypoint] Error: UID:GID $(id -u):$(id -g) cannot access ${path}. Match PUID/PGID to the existing /config volume owner or chown the volume on the host." >&2
+        exit 1
+      fi
+    fi
+  done
+}
+
+if (( EUID == 0 )); then
+  uid="${PUID:-1000}"
+  gid="${PGID:-1000}"
+  [[ "${uid}" =~ ^[1-9][0-9]*$ && "${gid}" =~ ^[1-9][0-9]*$ ]] || fail "PUID and PGID must be positive integers."
+
+  image_uid="$(id -u ubuntu)"
+  image_gid="$(id -g ubuntu)"
+  if [[ "${image_uid}" != "${uid}" || "${image_gid}" != "${gid}" ]]; then
+    if [[ "${image_uid}" != "${uid}" ]] && getent passwd "${uid}" >/dev/null; then
+      fail "UID ${uid} is already assigned to another user in the container."
+    fi
+    if ! getent group "${gid}" >/dev/null; then
+      groupadd -g "${gid}" "wechat-gid-${gid}"
+    fi
+    usermod -d /nonexistent ubuntu
+    usermod -u "${uid}" -g "${gid}" ubuntu
+    usermod -d /config ubuntu
+    chown -R "${uid}:${gid}" /etc/service
+  fi
+
+  session_groups="$(id -G ubuntu)"
+  for extra_gid in $(id -G); do
+    if [[ "${extra_gid}" != "0" && " ${session_groups} " != *" ${extra_gid} "* ]]; then
+      session_groups+=" ${extra_gid}"
+    fi
+  done
+  for device in /dev/dri/card* /dev/dri/renderD*; do
+    [[ -c "${device}" ]] || continue
+    device_gid="$(stat -c %g "${device}")"
+    if [[ "${device_gid}" != "0" && " ${session_groups} " != *" ${device_gid} "* ]]; then
+      session_groups+=" ${device_gid}"
+    fi
+  done
+
+  mkdir -pm1777 /dev/input /tmp/.X11-unix /tmp/.ICE-unix 2>/dev/null || true
+
+  cache_dir="${WECHAT_CACHE_DIR:-/config/.wechat-cache}"
+  state_dir="${WECHAT_STATE_DIR:-/var/lib/wechat-selkies}"
+  mkdir -p /config
+  prepare_secure_dir "${cache_dir}" 0 0 0700 true false false
+  prepare_secure_dir "${state_dir}" 0 0 0755 false true false
+  prepare_secure_dir "${state_dir}/staging" 0 0 0700 true true false
+  /usr/local/bin/wechat-supervisor bootstrap --cache-dir "${cache_dir}" --state-dir "${state_dir}"
+  select_wechat_icon
+
+  session_cmd=(setpriv --reuid="${uid}" --regid="${gid}" --groups="${session_groups// /,}")
+  if ! "${session_cmd[@]}" sh -c 'test -w /config && test -x /config'; then
+    chown "${uid}:${gid}" /config || fail "Cannot make /config writable for ${uid}:${gid}."
+  fi
+
+  "${session_cmd[@]}" bash -c "$(declare -f verify_profile_access); verify_profile_access"
+
+  if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]] && ! "${session_cmd[@]}" test -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}"; then
+    fail "Session user ${uid}:${gid} cannot read SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE})."
+  fi
+
+  if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
+    if [[ -z "${SELKIES_HTTPS_KEY:-}" ]] && ! "${session_cmd[@]}" test -r /config/ssl/cert.key; then
+      fail "Session user ${uid}:${gid} cannot read /config/ssl/cert.key."
+    fi
+    export SELKIES_HTTPS_CERT="${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}"
+    export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
+  fi
+
+  runtime_dir="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
+  prepare_secure_dir "${runtime_dir}" "${uid}" "${gid}" 0700 false false true
+
+  export HOME="/config"
+  "${session_cmd[@]}" bash -c "$(declare -f migrate_openbox_config); migrate_openbox_config"
+
+  cd /config
+  exec "${session_cmd[@]}" /etc/container-entrypoint.sh "$@"
+fi
+
+if [[ ! -x /usr/bin/wechat ]]; then
+  fail "Running non-root without a pre-installed /usr/bin/wechat. Start as root for first-boot bootstrap or build with INSTALL_WECHAT_AT_BUILD=true."
+fi
+
+export HOME="/config"
+select_wechat_icon
+verify_profile_access
+if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
+  export SELKIES_HTTPS_CERT="${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}"
+  export SELKIES_HTTPS_KEY="${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}"
+fi
+migrate_openbox_config
+cd /config
+exec /etc/container-entrypoint.sh "$@"

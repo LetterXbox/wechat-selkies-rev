@@ -1,6 +1,6 @@
 # GPU Acceleration Guide
 
-WeChat Selkies Rev uses **Selkies 2.2+** (`pixelflux` + XLibre `Xvfb` with Glamor/DRI3) to keep desktop rendering and H.264/VP9 video encoding on the GPU whenever a compatible render node is passed into the container.
+WeChat Selkies Rev uses **Selkies 2.3** (`pixelflux` + XLibre `Xvfb` with Glamor/DRI3) to keep desktop rendering and H.264/VP9 video encoding on the GPU whenever a compatible render node is passed into the container.
 
 By default, the image configures:
 
@@ -29,7 +29,7 @@ Works on bare-metal Linux hosts and Proxmox VMs with an Intel iGPU passthrough o
    lspci -nnk | grep -A3 -E 'VGA|Display'
    sudo dmesg | grep -iE 'i915|SR-IOV|GuC'
    ```
-3. Pass `/dev/dri` into the container. The base image's `init-video` service automatically matches the container user's group to the host render node's GID, so no manual `--group-add` is required.
+3. Pass `/dev/dri` into the container. The container entrypoint (`wechat-entrypoint`) automatically adds the host render node's GID to the session user's supplemental groups, so no manual `--group-add` is required.
 
 ### Compose Configuration
 
