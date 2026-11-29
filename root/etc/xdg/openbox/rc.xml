@@ -9,6 +9,17 @@
       <focus>no</focus>
       <maximized>no</maximized>
     </application>
+    <application class="stalonetray">
+      <decor>no</decor>
+      <focus>no</focus>
+      <layer>below</layer>
+      <maximized>no</maximized>
+      <skip_taskbar>yes</skip_taskbar>
+      <position force="yes">
+        <x>0</x>
+        <y>0</y>
+      </position>
+    </application>
     <application type="dock">
       <maximized>no</maximized>
     </application>

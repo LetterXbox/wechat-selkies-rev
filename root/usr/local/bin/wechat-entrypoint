@@ -238,6 +238,7 @@ migrate_openbox_config() {
   local ob_dir="/config/.config/openbox"
   local rc="${ob_dir}/rc.xml"
   local legacy_autostart_sha="28f7897b80afbc297002e9b6bf8c726eb291b710c7b0763275383a69f78bb4c5"
+  local prev_autostart_sha="9269a5187bd2fec368671193b2b3395d6d9d49baeac42e6b51cc5fde41a7531a"
   local legacy_menu_sha="6b96c740469210f296701948d49a3b567e319f8b14ea627b843bb9f8fd675565"
 
   if [[ ! -d "${ob_dir}" ]]; then
@@ -248,7 +249,7 @@ migrate_openbox_config() {
     local cur_autostart_sha cur_autostart_trimmed
     cur_autostart_sha="$(sha256sum "${ob_dir}/autostart" | awk '{print $1}')"
     cur_autostart_trimmed="$(/usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read().strip())' "${ob_dir}/autostart")"
-    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
+    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_sha}" == "${prev_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
       cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
       chmod 0755 "${ob_dir}/autostart"
     fi
@@ -486,6 +487,7 @@ def insert_scoped_rule(
     winner: ET.Element | None,
     attrs: dict[str, str],
     overrides: list[tuple[str, str]],
+    extra_children: list[ET.Element] | None = None,
 ) -> None:
     global first_apps
     if container is not None:
@@ -498,7 +500,10 @@ def insert_scoped_rule(
         target = first_apps
     tag = qname("windowRule") if target is first_win_rules else qname("application")
     rule = ET.Element(tag, attrs)
-    override_names = {name.lower() for name, _ in overrides}
+    extra_children = extra_children or []
+    override_names = {name.lower() for name, _ in overrides} | {
+        local_name(child.tag).lower() for child in extra_children
+    }
     if winner is not None:
         for child in winner:
             if local_name(child.tag).lower() not in override_names:
@@ -506,6 +511,8 @@ def insert_scoped_rule(
     for name, value in overrides:
         sub = ET.SubElement(rule, qname(name))
         sub.text = value
+    for child in extra_children:
+        rule.append(copy.deepcopy(child))
     target.insert(idx if idx is not None else len(target), rule)
 
 
@@ -521,6 +528,29 @@ if tray_winner is None or is_catchall_rule(tray_winner):
         tray_winner,
         {"class": "stalonetray", "type": "dock"},
         [("maximized", "no")],
+    )
+    changed = True
+
+tray_util_box, tray_util_idx, tray_util_winner = first_matching_rule(
+    first_apps, first_win_rules, "stalonetray", "stalonetray", "stalonetray", "utility"
+)
+if tray_util_winner is None or is_catchall_rule(tray_util_winner) or is_generic_utility_rule(tray_util_winner):
+    tray_pos = ET.Element(qname("position"), {"force": "yes"})
+    ET.SubElement(tray_pos, qname("x")).text = "0"
+    ET.SubElement(tray_pos, qname("y")).text = "0"
+    insert_scoped_rule(
+        tray_util_box,
+        tray_util_idx,
+        tray_util_winner,
+        {"class": "stalonetray", "type": "utility"},
+        [
+            ("decor", "no"),
+            ("focus", "no"),
+            ("layer", "below"),
+            ("maximized", "no"),
+            ("skip_taskbar", "yes"),
+        ],
+        [tray_pos],
     )
     changed = True
 
