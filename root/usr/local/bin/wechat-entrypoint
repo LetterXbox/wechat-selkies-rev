@@ -324,7 +324,7 @@ def normalize_to_utf8(data: bytes) -> bytes:
 
 try:
     work_bytes = normalize_to_utf8(raw_bytes)
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
     root = ET.fromstring(work_bytes, parser=parser)
     tree = ET.ElementTree(root)
 except (LookupError, UnicodeDecodeError, ET.ParseError) as exc:
@@ -431,6 +431,25 @@ def is_generic_utility_rule(el: ET.Element) -> bool:
     )
 
 
+def is_exact_stalonetray_rule(el: ET.Element) -> bool:
+    if not is_rule_element(el):
+        return False
+    cls = get_attr_ci(el, "class")
+    name = get_attr_ci(el, "name")
+    title = get_attr_ci(el, "title")
+    wtype = get_attr_ci(el, "type")
+    if wtype is not None and wtype.lower() != "utility":
+        return False
+    cls_exact = cls is not None and cls.lower() == "stalonetray"
+    name_exact = name is not None and name.lower() == "stalonetray"
+    if not (cls_exact or name_exact):
+        return False
+    for val in (cls, name, title):
+        if val is not None and not is_all_stars(val) and val.lower() != "stalonetray":
+            return False
+    return True
+
+
 def has_no_setting(el: ET.Element, tag: str) -> bool:
     child = find_child_ci(el, tag)
     return child is not None and (child.text or "").strip().lower() in ("no", "false", "0")
@@ -534,22 +553,35 @@ if tray_winner is None or is_catchall_rule(tray_winner):
 tray_util_box, tray_util_idx, tray_util_winner = first_matching_rule(
     first_apps, first_win_rules, "stalonetray", "stalonetray", "stalonetray", "utility"
 )
-if tray_util_winner is None or is_catchall_rule(tray_util_winner) or is_generic_utility_rule(tray_util_winner):
-    tray_pos = ET.Element(qname("position"), {"force": "yes"})
-    ET.SubElement(tray_pos, qname("x")).text = "0"
-    ET.SubElement(tray_pos, qname("y")).text = "0"
+tray_util_defaults = [
+    ("decor", "no"),
+    ("focus", "no"),
+    ("layer", "below"),
+    ("maximized", "no"),
+    ("skip_taskbar", "yes"),
+]
+tray_pos = ET.Element(qname("position"), {"force": "yes"})
+ET.SubElement(tray_pos, qname("x")).text = "0"
+ET.SubElement(tray_pos, qname("y")).text = "0"
+if tray_util_winner is not None and is_exact_stalonetray_rule(tray_util_winner):
+    for name, value in tray_util_defaults:
+        if find_child_ci(tray_util_winner, name) is None:
+            sub = ET.SubElement(tray_util_winner, qname(name))
+            sub.text = value
+            changed = True
+    if find_child_ci(tray_util_winner, "position") is None:
+        tray_util_winner.append(copy.deepcopy(tray_pos))
+        changed = True
+else:
+    tray_util_overrides = list(tray_util_defaults)
+    if tray_util_winner is not None:
+        tray_util_overrides.extend([("fullscreen", "no"), ("iconic", "no")])
     insert_scoped_rule(
         tray_util_box,
         tray_util_idx,
         tray_util_winner,
         {"class": "stalonetray", "type": "utility"},
-        [
-            ("decor", "no"),
-            ("focus", "no"),
-            ("layer", "below"),
-            ("maximized", "no"),
-            ("skip_taskbar", "yes"),
-        ],
+        tray_util_overrides,
         [tray_pos],
     )
     changed = True
