@@ -23,6 +23,7 @@ const GEOMETRY_TOLERANCE_PX: i32 = 2;
 
 // EWMH _NET_MOVERESIZE_WINDOW flags: NorthWest gravity (1) + X|Y|W|H (bits 8..11) + pager source (2 << 12).
 const MOVERESIZE_FLAGS: u32 = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
+const MOVE_ONLY_FLAGS: u32 = 1 | (1 << 8) | (1 << 9) | (2 << 12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetGeometry {
@@ -34,6 +35,7 @@ pub struct TargetGeometry {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SizeHints {
+    pub position: Option<(i32, i32)>,
     pub min_width: Option<u32>,
     pub min_height: Option<u32>,
     pub max_width: Option<u32>,
@@ -54,6 +56,7 @@ impl SizeHints {
 pub enum PrimaryWindowType {
     Normal,
     Dialog,
+    Utility,
     Other,
 }
 
@@ -241,6 +244,69 @@ pub fn geometry_matches(
         && (height as i32 - target.height as i32).abs() <= GEOMETRY_TOLERANCE_PX
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitAction {
+    None,
+    Maximize,
+    ClearMaximizedAndMoveResize(TargetGeometry),
+}
+
+pub fn plan_fit_action(
+    selection: FitSelection,
+    abs_x: i32,
+    abs_y: i32,
+    width: u16,
+    height: u16,
+    is_maximized: bool,
+) -> FitAction {
+    match selection.kind {
+        FitTargetKind::Main => {
+            // selkies-wm promotes unmaximized borderless output-sized windows to Layer::Fullscreen
+            // while focused, hiding non-focused utility popups (emoji/search suggestions) behind them.
+            if is_maximized {
+                FitAction::None
+            } else {
+                FitAction::Maximize
+            }
+        }
+        FitTargetKind::LoginDialog => {
+            if !is_maximized && geometry_matches(abs_x, abs_y, width, height, selection.geometry) {
+                FitAction::None
+            } else {
+                FitAction::ClearMaximizedAndMoveResize(selection.geometry)
+            }
+        }
+    }
+}
+
+pub fn compute_utility_popup_position(
+    abs_x: i32,
+    abs_y: i32,
+    width: u16,
+    height: u16,
+    hints: SizeHints,
+    viewport_w: u16,
+    viewport_h: u16,
+) -> Option<(i32, i32)> {
+    // selkies-wm queries WM_NORMAL_HINTS with type WM_NORMAL_HINTS instead of WM_SIZE_HINTS,
+    // dropping Qt's USPosition/PPosition and placing newly mapped utility popups at (0, 0).
+    if abs_x.abs() > GEOMETRY_TOLERANCE_PX || abs_y.abs() > GEOMETRY_TOLERANCE_PX {
+        return None;
+    }
+    let (hint_x, hint_y) = hints.position?;
+    if hint_x == 0 && hint_y == 0 {
+        return None;
+    }
+    let max_x = (viewport_w as i32 - width as i32).max(0);
+    let max_y = (viewport_h as i32 - height as i32).max(0);
+    let x = hint_x.clamp(0, max_x);
+    let y = hint_y.clamp(0, max_y);
+    if x.abs() <= GEOMETRY_TOLERANCE_PX && y.abs() <= GEOMETRY_TOLERANCE_PX {
+        return None;
+    }
+    Some((x, y))
+}
+
 pub fn spawn_watcher(state: Arc<SharedState>, _show_tray: bool) -> Result<JoinHandle<()>> {
     let handle = std::thread::Builder::new()
         .name("x11-autofit".to_string())
@@ -254,6 +320,7 @@ pub fn fit_once(_show_tray: bool) -> Result<()> {
     let atoms = Atoms::intern(&conn)?;
     let mut tracked_main = None;
     let mut centered_dialogs = HashSet::new();
+    let mut repositioned_popups = HashSet::new();
     let _ = fit_wechat_windows(
         &conn,
         root,
@@ -262,6 +329,7 @@ pub fn fit_once(_show_tray: bool) -> Result<()> {
         true,
         &mut tracked_main,
         &mut centered_dialogs,
+        &mut repositioned_popups,
     );
     Ok(())
 }
@@ -297,22 +365,30 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
 
     let mut last_viewport: Option<(u16, u16)> = None;
     let mut last_fit = Instant::now() - Duration::from_secs(10);
+    let mut pending_fit = false;
+    let mut pending_recenter = false;
     let mut tracked_main: Option<Window> = None;
     let mut centered_dialogs: HashSet<Window> = HashSet::new();
+    let mut repositioned_popups: HashSet<Window> = HashSet::new();
 
     while !state.shutdown.load(Ordering::Relaxed) {
         let explicit_fit = state.fit_requested.swap(false, Ordering::SeqCst);
-        let mut need_fit = explicit_fit;
+        let mut client_list_changed = false;
         let mut viewport_changed = false;
+        if explicit_fit {
+            pending_fit = true;
+            pending_recenter = true;
+        }
 
         while let Some(event) = conn.poll_for_event()? {
             match event {
                 Event::RandrScreenChangeNotify(_) => {
-                    need_fit = true;
+                    pending_fit = true;
                     viewport_changed = true;
                 }
                 Event::PropertyNotify(ev) if ev.atom == atoms.net_client_list => {
-                    need_fit = true;
+                    pending_fit = true;
+                    client_list_changed = true;
                 }
                 _ => {}
             }
@@ -323,29 +399,37 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
             state.set_display_state(true, Some(vp));
             if last_viewport != Some(vp) {
                 last_viewport = Some(vp);
-                need_fit = true;
+                pending_fit = true;
                 viewport_changed = true;
             }
         }
 
         if viewport_changed {
             centered_dialogs.clear();
+            pending_recenter = true;
         }
 
-        if need_fit && (explicit_fit || last_fit.elapsed() >= Duration::from_millis(350)) {
+        let run_full_fit =
+            pending_fit && (explicit_fit || last_fit.elapsed() >= Duration::from_millis(350));
+        if run_full_fit {
             let _ = fit_wechat_windows(
                 conn,
                 root,
                 &atoms,
                 explicit_fit,
-                explicit_fit || viewport_changed,
+                pending_recenter,
                 &mut tracked_main,
                 &mut centered_dialogs,
+                &mut repositioned_popups,
             );
             last_fit = Instant::now();
+            pending_fit = false;
+            pending_recenter = false;
+        } else if client_list_changed {
+            let _ = reposition_utility_popups(conn, root, &atoms, &mut repositioned_popups);
         }
 
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
@@ -355,6 +439,7 @@ struct Atoms {
     net_wm_window_type: Atom,
     net_wm_window_type_normal: Atom,
     net_wm_window_type_dialog: Atom,
+    net_wm_window_type_utility: Atom,
     kde_net_wm_window_type_override: Atom,
     net_active_window: Atom,
     net_moveresize_window: Atom,
@@ -375,6 +460,7 @@ impl Atoms {
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             net_wm_window_type_normal: intern(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
             net_wm_window_type_dialog: intern(b"_NET_WM_WINDOW_TYPE_DIALOG")?,
+            net_wm_window_type_utility: intern(b"_NET_WM_WINDOW_TYPE_UTILITY")?,
             kde_net_wm_window_type_override: intern(b"_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             net_moveresize_window: intern(b"_NET_MOVERESIZE_WINDOW")?,
@@ -388,16 +474,7 @@ impl Atoms {
     }
 }
 
-fn fit_wechat_windows(
-    conn: &RustConnection,
-    root: Window,
-    atoms: &Atoms,
-    raise: bool,
-    recenter_dialogs: bool,
-    tracked_main: &mut Option<Window>,
-    centered_dialogs: &mut HashSet<Window>,
-) -> Result<()> {
-    let root_geom = conn.get_geometry(root)?.reply()?;
+fn read_client_list(conn: &RustConnection, root: Window, atoms: &Atoms) -> Result<Vec<Window>> {
     let prop = conn
         .get_property(
             false,
@@ -408,11 +485,119 @@ fn fit_wechat_windows(
             1024,
         )?
         .reply()?;
-    let Some(windows_iter) = prop.value32() else {
-        return Ok(());
-    };
-    let windows: Vec<Window> = windows_iter.collect();
+    Ok(prop.value32().map(|it| it.collect()).unwrap_or_default())
+}
+
+fn reposition_utility_popups_for_candidates(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+    candidates: &[WindowCandidate],
+    viewport_w: u16,
+    viewport_h: u16,
+    repositioned_popups: &mut HashSet<Window>,
+) -> bool {
+    let mut moved_any = false;
+    for cand in candidates
+        .iter()
+        .filter(|c| c.primary_type == PrimaryWindowType::Utility)
+    {
+        if repositioned_popups.contains(&cand.window) {
+            continue;
+        }
+        let Some(coords) = conn
+            .translate_coordinates(cand.window, root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            continue;
+        };
+        if let Some((x, y)) = compute_utility_popup_position(
+            coords.dst_x as i32,
+            coords.dst_y as i32,
+            cand.width,
+            cand.height,
+            cand.hints,
+            viewport_w,
+            viewport_h,
+        ) {
+            move_window(conn, root, cand.window, x, y, atoms);
+            moved_any = true;
+        }
+        repositioned_popups.insert(cand.window);
+    }
+    moved_any
+}
+
+fn reposition_utility_popups(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+    repositioned_popups: &mut HashSet<Window>,
+) -> Result<()> {
+    let root_geom = conn.get_geometry(root)?.reply()?;
+    let windows = read_client_list(conn, root, atoms)?;
+    repositioned_popups.retain(|w| windows.contains(w));
+
+    let mut candidates = Vec::new();
+    for win in windows {
+        let Ok(wm_class) = read_wm_class(conn, win) else {
+            continue;
+        };
+        if !is_wechat_class(&wm_class) {
+            continue;
+        }
+        let Ok(primary_type) = read_primary_window_type(conn, win, atoms) else {
+            continue;
+        };
+        if primary_type != PrimaryWindowType::Utility {
+            continue;
+        }
+        let Ok(geom) = conn.get_geometry(win)?.reply() else {
+            continue;
+        };
+        let hints = read_size_hints(conn, win).unwrap_or_default();
+        candidates.push(WindowCandidate {
+            window: win,
+            wm_class,
+            primary_type,
+            is_transient: false,
+            has_auxiliary_state: false,
+            width: geom.width,
+            height: geom.height,
+            hints,
+        });
+    }
+
+    if reposition_utility_popups_for_candidates(
+        conn,
+        root,
+        atoms,
+        &candidates,
+        root_geom.width,
+        root_geom.height,
+        repositioned_popups,
+    ) {
+        conn.flush()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_wechat_windows(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+    raise: bool,
+    recenter_dialogs: bool,
+    tracked_main: &mut Option<Window>,
+    centered_dialogs: &mut HashSet<Window>,
+    repositioned_popups: &mut HashSet<Window>,
+) -> Result<()> {
+    let root_geom = conn.get_geometry(root)?.reply()?;
+    let windows = read_client_list(conn, root, atoms)?;
     centered_dialogs.retain(|w| windows.contains(w));
+    repositioned_popups.retain(|w| windows.contains(w));
     if tracked_main.is_some_and(|w| !windows.contains(&w)) {
         *tracked_main = None;
     }
@@ -446,12 +631,25 @@ fn fit_wechat_windows(
         });
     }
 
+    let moved_popup = reposition_utility_popups_for_candidates(
+        conn,
+        root,
+        atoms,
+        &candidates,
+        root_geom.width,
+        root_geom.height,
+        repositioned_popups,
+    );
+
     let Some(selection) = select_window_to_fit(
         &candidates,
         *tracked_main,
         root_geom.width,
         root_geom.height,
     ) else {
+        if moved_popup {
+            conn.flush()?;
+        }
         return Ok(());
     };
 
@@ -461,6 +659,9 @@ fn fit_wechat_windows(
         }
         FitTargetKind::LoginDialog => {
             if !recenter_dialogs && centered_dialogs.contains(&selection.window) {
+                if moved_popup {
+                    conn.flush()?;
+                }
                 return Ok(());
             }
             centered_dialogs.insert(selection.window);
@@ -468,6 +669,9 @@ fn fit_wechat_windows(
     }
 
     let Ok(geom) = conn.get_geometry(selection.window)?.reply() else {
+        if moved_popup {
+            conn.flush()?;
+        }
         return Ok(());
     };
     let (abs_x, abs_y) = conn
@@ -476,10 +680,24 @@ fn fit_wechat_windows(
         .and_then(|cookie| cookie.reply().ok())
         .map(|r| (r.dst_x as i32, r.dst_y as i32))
         .unwrap_or((geom.x as i32, geom.y as i32));
+    let is_maximized = is_maximized_state(conn, selection.window, atoms).unwrap_or(false);
 
-    if !geometry_matches(abs_x, abs_y, geom.width, geom.height, selection.geometry) {
-        clear_maximized_state(conn, root, selection.window, atoms);
-        moveresize_window(conn, root, selection.window, selection.geometry, atoms);
+    match plan_fit_action(
+        selection,
+        abs_x,
+        abs_y,
+        geom.width,
+        geom.height,
+        is_maximized,
+    ) {
+        FitAction::None => {}
+        FitAction::Maximize => {
+            set_maximized_state(conn, root, selection.window, atoms);
+        }
+        FitAction::ClearMaximizedAndMoveResize(target) => {
+            clear_maximized_state(conn, root, selection.window, atoms);
+            moveresize_window(conn, root, selection.window, target, atoms);
+        }
     }
     if raise {
         let _ = conn.map_window(selection.window);
@@ -500,6 +718,7 @@ fn classify_window_types(
     types: &[Atom],
     normal: Atom,
     dialog: Atom,
+    utility: Atom,
     kde_override: Atom,
 ) -> PrimaryWindowType {
     // Qt prepends _KDE_NET_WM_WINDOW_TYPE_OVERRIDE on frameless windows before the EWMH type.
@@ -507,6 +726,7 @@ fn classify_window_types(
         None => PrimaryWindowType::Normal,
         Some(t) if t == normal => PrimaryWindowType::Normal,
         Some(t) if t == dialog => PrimaryWindowType::Dialog,
+        Some(t) if t == utility => PrimaryWindowType::Utility,
         Some(_) => PrimaryWindowType::Other,
     }
 }
@@ -527,6 +747,7 @@ fn read_primary_window_type(
         &types,
         atoms.net_wm_window_type_normal,
         atoms.net_wm_window_type_dialog,
+        atoms.net_wm_window_type_utility,
         atoms.kde_net_wm_window_type_override,
     ))
 }
@@ -561,6 +782,42 @@ fn has_auxiliary_wm_state(conn: &RustConnection, win: Window, atoms: &Atoms) -> 
     }))
 }
 
+fn is_maximized_state(conn: &RustConnection, win: Window, atoms: &Atoms) -> Result<bool> {
+    let reply = conn
+        .get_property(false, win, atoms.net_wm_state, AtomEnum::ATOM, 0, 32)?
+        .reply()?;
+    let Some(states) = reply.value32() else {
+        return Ok(false);
+    };
+    let mut horz = false;
+    let mut vert = false;
+    for state in states {
+        if state == atoms.net_wm_state_maximized_horz {
+            horz = true;
+        } else if state == atoms.net_wm_state_maximized_vert {
+            vert = true;
+        }
+    }
+    Ok(horz && vert)
+}
+
+fn parse_size_hints(vals: &[u32]) -> SizeHints {
+    if vals.is_empty() {
+        return SizeHints::default();
+    }
+    let flags = vals[0];
+    let has_pos = (flags & ((1 << 0) | (1 << 2))) != 0 && vals.len() >= 3;
+    let has_min = (flags & (1 << 4)) != 0 && vals.len() >= 7;
+    let has_max = (flags & (1 << 5)) != 0 && vals.len() >= 9;
+    SizeHints {
+        position: has_pos.then(|| (vals[1] as i32, vals[2] as i32)),
+        min_width: has_min.then(|| vals[5]),
+        min_height: has_min.then(|| vals[6]),
+        max_width: has_max.then(|| vals[7]),
+        max_height: has_max.then(|| vals[8]),
+    }
+}
+
 fn read_size_hints(conn: &RustConnection, win: Window) -> Result<SizeHints> {
     let reply = conn
         .get_property(
@@ -573,18 +830,22 @@ fn read_size_hints(conn: &RustConnection, win: Window) -> Result<SizeHints> {
         )?
         .reply()?;
     let vals: Vec<u32> = reply.value32().map(|it| it.collect()).unwrap_or_default();
-    if vals.len() < 9 {
-        return Ok(SizeHints::default());
-    }
-    let flags = vals[0];
-    let has_min = (flags & (1 << 4)) != 0;
-    let has_max = (flags & (1 << 5)) != 0;
-    Ok(SizeHints {
-        min_width: has_min.then_some(vals[5]),
-        min_height: has_min.then_some(vals[6]),
-        max_width: has_max.then_some(vals[7]),
-        max_height: has_max.then_some(vals[8]),
-    })
+    Ok(parse_size_hints(&vals))
+}
+
+fn move_window(conn: &RustConnection, root: Window, win: Window, x: i32, y: i32, atoms: &Atoms) {
+    let ev = ClientMessageEvent::new(
+        32,
+        win,
+        atoms.net_moveresize_window,
+        [MOVE_ONLY_FLAGS, x.max(0) as u32, y.max(0) as u32, 0, 0],
+    );
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
 }
 
 fn moveresize_window(
@@ -605,6 +866,27 @@ fn moveresize_window(
             target.y.max(0) as u32,
             target.width,
             target.height,
+        ],
+    );
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
+}
+
+fn set_maximized_state(conn: &RustConnection, root: Window, win: Window, atoms: &Atoms) {
+    let ev = ClientMessageEvent::new(
+        32,
+        win,
+        atoms.net_wm_state,
+        [
+            1,
+            atoms.net_wm_state_maximized_horz,
+            atoms.net_wm_state_maximized_vert,
+            2,
+            0,
         ],
     );
     let _ = conn.send_event(
@@ -667,6 +949,7 @@ mod tests {
     #[test]
     fn centers_fixed_size_login_dialog_without_stretching() {
         let hints = SizeHints {
+            position: None,
             min_width: Some(380),
             min_height: Some(500),
             max_width: Some(380),
@@ -698,6 +981,7 @@ mod tests {
 
     fn fixed_hints(w: u32, h: u32) -> SizeHints {
         SizeHints {
+            position: None,
             min_width: Some(w),
             min_height: Some(h),
             max_width: Some(w),
@@ -715,6 +999,7 @@ mod tests {
             width: 1000,
             height: 700,
             hints: SizeHints {
+                position: None,
                 min_width: Some(700),
                 min_height: Some(500),
                 max_width: None,
@@ -906,11 +1191,18 @@ mod tests {
     fn classifies_kde_override_prefix_using_underlying_ewmh_type() {
         const NORMAL: Atom = 1;
         const DIALOG: Atom = 2;
-        const KDE_OVERRIDE: Atom = 3;
-        const POPUP_MENU: Atom = 4;
+        const UTILITY: Atom = 3;
+        const KDE_OVERRIDE: Atom = 4;
+        const POPUP_MENU: Atom = 5;
 
         assert_eq!(
-            classify_window_types(&[KDE_OVERRIDE, NORMAL], NORMAL, DIALOG, KDE_OVERRIDE),
+            classify_window_types(
+                &[KDE_OVERRIDE, NORMAL],
+                NORMAL,
+                DIALOG,
+                UTILITY,
+                KDE_OVERRIDE
+            ),
             PrimaryWindowType::Normal
         );
         assert_eq!(
@@ -918,15 +1210,37 @@ mod tests {
                 &[KDE_OVERRIDE, DIALOG, NORMAL],
                 NORMAL,
                 DIALOG,
+                UTILITY,
                 KDE_OVERRIDE
             ),
             PrimaryWindowType::Dialog
         );
         assert_eq!(
             classify_window_types(
+                &[UTILITY, KDE_OVERRIDE, NORMAL],
+                NORMAL,
+                DIALOG,
+                UTILITY,
+                KDE_OVERRIDE
+            ),
+            PrimaryWindowType::Utility
+        );
+        assert_eq!(
+            classify_window_types(
+                &[KDE_OVERRIDE, UTILITY, NORMAL],
+                NORMAL,
+                DIALOG,
+                UTILITY,
+                KDE_OVERRIDE
+            ),
+            PrimaryWindowType::Utility
+        );
+        assert_eq!(
+            classify_window_types(
                 &[KDE_OVERRIDE, POPUP_MENU, NORMAL],
                 NORMAL,
                 DIALOG,
+                UTILITY,
                 KDE_OVERRIDE
             ),
             PrimaryWindowType::Other
@@ -944,6 +1258,7 @@ mod tests {
             width: 946,
             height: 408,
             hints: SizeHints {
+                position: None,
                 min_width: Some(420),
                 min_height: Some(408),
                 max_width: Some(1484),
@@ -964,6 +1279,129 @@ mod tests {
                     height: 678,
                 },
             })
+        );
+    }
+
+    #[test]
+    fn plans_maximize_for_unmaximized_main_window_and_noop_when_maximized() {
+        let selection = FitSelection {
+            window: 10,
+            kind: FitTargetKind::Main,
+            geometry: TargetGeometry {
+                x: 0,
+                y: 0,
+                width: 1134,
+                height: 674,
+            },
+        };
+
+        assert_eq!(
+            plan_fit_action(selection, 0, 0, 1134, 674, false),
+            FitAction::Maximize
+        );
+        assert_eq!(
+            plan_fit_action(selection, 0, 0, 1134, 674, true),
+            FitAction::None
+        );
+    }
+
+    #[test]
+    fn plans_unmaximize_and_center_for_login_dialog() {
+        let target = TargetGeometry {
+            x: 450,
+            y: 150,
+            width: 380,
+            height: 500,
+        };
+        let selection = FitSelection {
+            window: 5,
+            kind: FitTargetKind::LoginDialog,
+            geometry: target,
+        };
+
+        assert_eq!(
+            plan_fit_action(selection, 450, 150, 380, 500, false),
+            FitAction::None
+        );
+        assert_eq!(
+            plan_fit_action(selection, 450, 150, 380, 500, true),
+            FitAction::ClearMaximizedAndMoveResize(target)
+        );
+        assert_eq!(
+            plan_fit_action(selection, 0, 0, 380, 500, false),
+            FitAction::ClearMaximizedAndMoveResize(target)
+        );
+    }
+
+    #[test]
+    fn parses_wm_normal_hints_position_and_size_bounds() {
+        let vals = [
+            (1 << 0) | (1 << 4) | (1 << 5),
+            310,
+            456,
+            332,
+            88,
+            332,
+            88,
+            332,
+            88,
+        ];
+        assert_eq!(
+            parse_size_hints(&vals),
+            SizeHints {
+                position: Some((310, 456)),
+                min_width: Some(332),
+                min_height: Some(88),
+                max_width: Some(332),
+                max_height: Some(88),
+            }
+        );
+
+        let no_pos = [1 << 4, 310, 456, 0, 0, 420, 408];
+        assert_eq!(
+            parse_size_hints(&no_pos),
+            SizeHints {
+                position: None,
+                min_width: Some(420),
+                min_height: Some(408),
+                max_width: None,
+                max_height: None,
+            }
+        );
+    }
+
+    #[test]
+    fn repositions_utility_popup_from_origin_to_clamped_hint_position() {
+        let hints = SizeHints {
+            position: Some((320, 440)),
+            ..SizeHints::default()
+        };
+        assert_eq!(
+            compute_utility_popup_position(0, 0, 332, 88, hints, 1134, 674),
+            Some((320, 440))
+        );
+
+        let offscreen = SizeHints {
+            position: Some((1050, 650)),
+            ..SizeHints::default()
+        };
+        assert_eq!(
+            compute_utility_popup_position(0, 0, 332, 88, offscreen, 1134, 674),
+            Some((802, 586))
+        );
+
+        assert_eq!(
+            compute_utility_popup_position(320, 440, 332, 88, hints, 1134, 674),
+            None
+        );
+
+        let origin_hint = SizeHints {
+            position: Some((0, 0)),
+            ..SizeHints::default()
+        };
+        assert_eq!(
+            compute_utility_popup_position(0, 0, 332, 88, origin_hint, 1134, 674),
+            None
         );
     }
 }
