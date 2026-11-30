@@ -132,11 +132,43 @@ fn is_login_dialog_candidate(cand: &WindowCandidate) -> bool {
     w >= MIN_LOGIN_WIDTH && h >= MIN_LOGIN_HEIGHT
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl WorkArea {
+    pub fn from_size(width: u16, height: u16) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn select_window_to_fit(
     candidates: &[WindowCandidate],
     tracked_main: Option<Window>,
     viewport_w: u16,
     viewport_h: u16,
+) -> Option<FitSelection> {
+    select_window_to_fit_in_workarea(
+        candidates,
+        tracked_main,
+        WorkArea::from_size(viewport_w, viewport_h),
+    )
+}
+
+pub fn select_window_to_fit_in_workarea(
+    candidates: &[WindowCandidate],
+    tracked_main: Option<Window>,
+    workarea: WorkArea,
 ) -> Option<FitSelection> {
     let main_candidates: Vec<&WindowCandidate> = candidates
         .iter()
@@ -150,9 +182,8 @@ pub fn select_window_to_fit(
         return Some(FitSelection {
             window: chosen.window,
             kind: FitTargetKind::Main,
-            geometry: compute_window_geometry(
-                viewport_w,
-                viewport_h,
+            geometry: compute_window_geometry_in_workarea(
+                workarea,
                 chosen.width,
                 chosen.height,
                 chosen.hints,
@@ -173,9 +204,8 @@ pub fn select_window_to_fit(
     best_login.map(|(chosen, _)| FitSelection {
         window: chosen.window,
         kind: FitTargetKind::LoginDialog,
-        geometry: compute_window_geometry(
-            viewport_w,
-            viewport_h,
+        geometry: compute_window_geometry_in_workarea(
+            workarea,
             chosen.width,
             chosen.height,
             chosen.hints,
@@ -183,9 +213,24 @@ pub fn select_window_to_fit(
     })
 }
 
+#[cfg(test)]
 pub fn compute_window_geometry(
     viewport_w: u16,
     viewport_h: u16,
+    current_w: u16,
+    current_h: u16,
+    hints: SizeHints,
+) -> TargetGeometry {
+    compute_window_geometry_in_workarea(
+        WorkArea::from_size(viewport_w, viewport_h),
+        current_w,
+        current_h,
+        hints,
+    )
+}
+
+pub fn compute_window_geometry_in_workarea(
+    workarea: WorkArea,
     current_w: u16,
     current_h: u16,
     hints: SizeHints,
@@ -194,13 +239,13 @@ pub fn compute_window_geometry(
         let w = hints
             .min_width
             .unwrap_or(current_w as u32)
-            .min(viewport_w as u32);
+            .min(workarea.width as u32);
         let h = hints
             .min_height
             .unwrap_or(current_h as u32)
-            .min(viewport_h as u32);
-        let x = ((viewport_w as i32) - (w as i32)).max(0) / 2;
-        let y = ((viewport_h as i32) - (h as i32)).max(0) / 2;
+            .min(workarea.height as u32);
+        let x = workarea.x + ((workarea.width as i32) - (w as i32)).max(0) / 2;
+        let y = workarea.y + ((workarea.height as i32) - (h as i32)).max(0) / 2;
         return TargetGeometry {
             x,
             y,
@@ -209,13 +254,13 @@ pub fn compute_window_geometry(
         };
     }
 
-    let mut w = viewport_w as u32;
-    let mut h = viewport_h as u32;
+    let mut w = workarea.width as u32;
+    let mut h = workarea.height as u32;
     if let Some(min_w) = hints.min_width {
-        w = w.max(min_w.min(viewport_w as u32));
+        w = w.max(min_w.min(workarea.width as u32));
     }
     if let Some(min_h) = hints.min_height {
-        h = h.max(min_h.min(viewport_h as u32));
+        h = h.max(min_h.min(workarea.height as u32));
     }
     if let Some(max_w) = hints.max_width.filter(|&v| v > 0) {
         w = w.min(max_w);
@@ -225,8 +270,8 @@ pub fn compute_window_geometry(
     }
 
     TargetGeometry {
-        x: 0,
-        y: 0,
+        x: workarea.x,
+        y: workarea.y,
         width: w.max(1),
         height: h.max(1),
     }
@@ -268,11 +313,9 @@ pub enum FitAction {
     ClearMaximizedAndMoveResize(TargetGeometry),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_fit_action(
     selection: FitSelection,
-    viewport_w: u16,
-    viewport_h: u16,
+    workarea: WorkArea,
     abs_x: i32,
     abs_y: i32,
     width: u16,
@@ -281,11 +324,11 @@ pub fn plan_fit_action(
 ) -> FitAction {
     match selection.kind {
         FitTargetKind::Main => {
-            let fills_viewport = selection.geometry.x == 0
-                && selection.geometry.y == 0
-                && selection.geometry.width >= viewport_w as u32
-                && selection.geometry.height >= viewport_h as u32;
-            if fills_viewport {
+            let fills_workarea = selection.geometry.x == workarea.x
+                && selection.geometry.y == workarea.y
+                && selection.geometry.width >= workarea.width as u32
+                && selection.geometry.height >= workarea.height as u32;
+            if fills_workarea {
                 // selkies-wm promotes unmaximized borderless output-sized windows to
                 // Layer::Fullscreen while focused, hiding non-focused utility popups behind them.
                 if maximized.both() {
@@ -293,12 +336,17 @@ pub fn plan_fit_action(
                 } else {
                     FitAction::Maximize
                 }
-            } else if !maximized.any()
-                && geometry_matches(abs_x, abs_y, width, height, selection.geometry)
-            {
-                FitAction::None
             } else {
-                FitAction::ClearMaximizedAndMoveResize(selection.geometry)
+                let respects_cap = width as u32 <= selection.geometry.width
+                    && height as u32 <= selection.geometry.height;
+                if !maximized.any()
+                    && respects_cap
+                    && geometry_matches(abs_x, abs_y, width, height, selection.geometry)
+                {
+                    FitAction::None
+                } else {
+                    FitAction::ClearMaximizedAndMoveResize(selection.geometry)
+                }
             }
         }
         FitTargetKind::LoginDialog => {
@@ -312,8 +360,8 @@ pub fn plan_fit_action(
     }
 }
 
-pub fn is_selkies_wm(has_selkies_atom: bool, has_ob_version: bool) -> bool {
-    has_selkies_atom && !has_ob_version
+pub fn is_selkies_wm(has_check_window_timestamp: bool, has_ob_version: bool) -> bool {
+    has_check_window_timestamp && !has_ob_version
 }
 
 pub fn compute_utility_popup_position(
@@ -322,23 +370,27 @@ pub fn compute_utility_popup_position(
     width: u16,
     height: u16,
     hints: SizeHints,
-    viewport_w: u16,
-    viewport_h: u16,
+    workarea: WorkArea,
 ) -> Option<(i32, i32)> {
     // selkies-wm queries WM_NORMAL_HINTS with type WM_NORMAL_HINTS instead of WM_SIZE_HINTS,
-    // dropping Qt XCB's USPosition/PPosition and placing newly mapped utility popups at (0, 0).
-    if abs_x.abs() > GEOMETRY_TOLERANCE_PX || abs_y.abs() > GEOMETRY_TOLERANCE_PX {
+    // dropping Qt XCB's USPosition/PPosition and placing newly mapped utility popups at the
+    // workarea origin.
+    if (abs_x - workarea.x).abs() > GEOMETRY_TOLERANCE_PX
+        || (abs_y - workarea.y).abs() > GEOMETRY_TOLERANCE_PX
+    {
         return None;
     }
     let (hint_x, hint_y) = hints.position?;
     if hint_x == 0 && hint_y == 0 {
         return None;
     }
-    let max_x = (viewport_w as i32 - width as i32).max(0);
-    let max_y = (viewport_h as i32 - height as i32).max(0);
-    let x = hint_x.clamp(0, max_x);
-    let y = hint_y.clamp(0, max_y);
-    if x.abs() <= GEOMETRY_TOLERANCE_PX && y.abs() <= GEOMETRY_TOLERANCE_PX {
+    let max_x = (workarea.x + workarea.width as i32 - width as i32).max(workarea.x);
+    let max_y = (workarea.y + workarea.height as i32 - height as i32).max(workarea.y);
+    let x = hint_x.clamp(workarea.x, max_x);
+    let y = hint_y.clamp(workarea.y, max_y);
+    if (x - workarea.x).abs() <= GEOMETRY_TOLERANCE_PX
+        && (y - workarea.y).abs() <= GEOMETRY_TOLERANCE_PX
+    {
         return None;
     }
     Some((x, y))
@@ -360,6 +412,10 @@ impl UtilityPopupTracker {
         self.states.retain(|w, _| windows.contains(w));
     }
 
+    pub fn clear(&mut self) {
+        self.states.clear();
+    }
+
     pub fn invalidate(&mut self, window: Window) -> bool {
         self.states.remove(&window).is_some()
     }
@@ -379,8 +435,7 @@ impl UtilityPopupTracker {
         width: u16,
         height: u16,
         hints: SizeHints,
-        viewport_w: u16,
-        viewport_h: u16,
+        workarea: WorkArea,
     ) -> Option<(i32, i32)> {
         let checks = match self.states.get(&window).copied() {
             Some(PopupTrackState::Settled) => return None,
@@ -388,8 +443,8 @@ impl UtilityPopupTracker {
             None => 0,
         };
 
-        let at_origin =
-            abs_x.abs() <= GEOMETRY_TOLERANCE_PX && abs_y.abs() <= GEOMETRY_TOLERANCE_PX;
+        let at_origin = (abs_x - workarea.x).abs() <= GEOMETRY_TOLERANCE_PX
+            && (abs_y - workarea.y).abs() <= GEOMETRY_TOLERANCE_PX;
         if !at_origin {
             self.states.insert(window, PopupTrackState::Settled);
             return None;
@@ -400,9 +455,7 @@ impl UtilityPopupTracker {
             return None;
         }
 
-        let desired = compute_utility_popup_position(
-            abs_x, abs_y, width, height, hints, viewport_w, viewport_h,
-        );
+        let desired = compute_utility_popup_position(abs_x, abs_y, width, height, hints, workarea);
         let next_checks = checks + 1;
         let next_state = if next_checks >= MAX_POPUP_ORIGIN_RECHECKS {
             PopupTrackState::Settled
@@ -474,14 +527,14 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
     )?;
     conn.flush()?;
 
-    let mut last_viewport: Option<(u16, u16)> = None;
+    let mut last_workarea: Option<WorkArea> = None;
     let mut last_fit = Instant::now() - Duration::from_secs(10);
     let mut pending_fit = false;
     let mut pending_recenter = false;
     let mut tracked_main: Option<Window> = None;
     let mut centered_dialogs: HashSet<Window> = HashSet::new();
     let mut popup_tracker = UtilityPopupTracker::default();
-    let mut cached_wm: Option<(Window, bool)> = None;
+    let mut cached_wm: Option<Window> = None;
 
     while !state.shutdown.load(Ordering::Relaxed) {
         let explicit_fit = state.fit_requested.swap(false, Ordering::SeqCst);
@@ -527,10 +580,10 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
         }
 
         if let Ok(geom) = conn.get_geometry(root)?.reply() {
-            let vp = read_workarea(conn, root, &atoms, geom.width, geom.height);
-            state.set_display_state(true, Some(vp));
-            if last_viewport != Some(vp) {
-                last_viewport = Some(vp);
+            let workarea = read_workarea(conn, root, &atoms, geom.width, geom.height);
+            state.set_display_state(true, Some((workarea.width, workarea.height)));
+            if last_workarea != Some(workarea) {
+                last_workarea = Some(workarea);
                 pending_fit = true;
                 viewport_changed = true;
             }
@@ -634,7 +687,7 @@ fn read_workarea(
     atoms: &Atoms,
     fallback_w: u16,
     fallback_h: u16,
-) -> (u16, u16) {
+) -> WorkArea {
     let vals: Vec<u32> = conn
         .get_property(false, root, atoms.net_workarea, AtomEnum::CARDINAL, 0, 4)
         .ok()
@@ -642,12 +695,14 @@ fn read_workarea(
         .and_then(|r| r.value32().map(|it| it.collect()))
         .unwrap_or_default();
     if vals.len() >= 4 && vals[2] > 0 && vals[3] > 0 {
-        (
-            vals[2].min(u16::MAX as u32) as u16,
-            vals[3].min(u16::MAX as u32) as u16,
-        )
+        WorkArea {
+            x: vals[0] as i32,
+            y: vals[1] as i32,
+            width: vals[2].min(u16::MAX as u32) as u16,
+            height: vals[3].min(u16::MAX as u32) as u16,
+        }
     } else {
-        (fallback_w, fallback_h)
+        WorkArea::from_size(fallback_w, fallback_h)
     }
 }
 
@@ -655,7 +710,7 @@ fn detect_selkies_wm(
     conn: &RustConnection,
     root: Window,
     atoms: &Atoms,
-    cached_wm: &mut Option<(Window, bool)>,
+    cached_wm: &mut Option<Window>,
 ) -> bool {
     let check_win = conn
         .get_property(
@@ -674,40 +729,51 @@ fn detect_selkies_wm(
         *cached_wm = None;
         return false;
     };
-    if let Some((cached_win, is_selkies)) = *cached_wm {
-        if cached_win == check_win {
-            return is_selkies;
-        }
+    if *cached_wm == Some(check_win) {
+        return true;
     }
-    let has_selkies_atom = conn
+    let has_check_window_timestamp = conn
         .intern_atom(true, b"_SELKIES_WM_TIMESTAMP")
         .ok()
         .and_then(|c| c.reply().ok())
-        .is_some_and(|r| r.atom != 0);
+        .map(|r| r.atom)
+        .filter(|&atom| atom != 0)
+        .and_then(|ts_atom| {
+            conn.get_property(false, check_win, ts_atom, AtomEnum::INTEGER, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+        })
+        .is_some_and(|reply| reply.type_ == u32::from(AtomEnum::INTEGER));
     let has_ob_version = conn
         .get_property(false, root, atoms.ob_version, AtomEnum::ANY, 0, 16)
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| !r.value.is_empty());
-    let result = is_selkies_wm(has_selkies_atom, has_ob_version);
-    *cached_wm = Some((check_win, result));
+    let result = is_selkies_wm(has_check_window_timestamp, has_ob_version);
+    *cached_wm = result.then_some(check_win);
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reposition_utility_popups_for_candidates(
     conn: &RustConnection,
     root: Window,
     atoms: &Atoms,
     candidates: &[WindowCandidate],
-    viewport_w: u16,
-    viewport_h: u16,
+    workarea: WorkArea,
     selkies_wm: bool,
     popup_tracker: &mut UtilityPopupTracker,
 ) -> bool {
     if !selkies_wm {
+        popup_tracker.clear();
         return false;
     }
+    let eligible: Vec<Window> = candidates
+        .iter()
+        .filter(|c| c.primary_type == PrimaryWindowType::Utility)
+        .map(|c| c.window)
+        .collect();
+    popup_tracker.retain_present(&eligible);
+
     let mut moved_any = false;
     for cand in candidates
         .iter()
@@ -727,8 +793,7 @@ fn reposition_utility_popups_for_candidates(
             cand.width,
             cand.height,
             cand.hints,
-            viewport_w,
-            viewport_h,
+            workarea,
         ) {
             move_window(conn, root, cand.window, x, y, atoms);
             moved_any = true;
@@ -742,17 +807,16 @@ fn reposition_utility_popups(
     root: Window,
     atoms: &Atoms,
     popup_tracker: &mut UtilityPopupTracker,
-    cached_wm: &mut Option<(Window, bool)>,
+    cached_wm: &mut Option<Window>,
 ) -> Result<()> {
     let selkies_wm = detect_selkies_wm(conn, root, atoms, cached_wm);
-    let windows = read_client_list(conn, root, atoms)?;
-    popup_tracker.retain_present(&windows);
     if !selkies_wm {
+        popup_tracker.clear();
         return Ok(());
     }
+    let windows = read_client_list(conn, root, atoms)?;
     let root_geom = conn.get_geometry(root)?.reply()?;
-    let (viewport_w, viewport_h) =
-        read_workarea(conn, root, atoms, root_geom.width, root_geom.height);
+    let workarea = read_workarea(conn, root, atoms, root_geom.width, root_geom.height);
 
     let mut candidates = Vec::new();
     for win in windows {
@@ -789,8 +853,7 @@ fn reposition_utility_popups(
         root,
         atoms,
         &candidates,
-        viewport_w,
-        viewport_h,
+        workarea,
         selkies_wm,
         popup_tracker,
     ) {
@@ -809,15 +872,13 @@ fn fit_wechat_windows(
     tracked_main: &mut Option<Window>,
     centered_dialogs: &mut HashSet<Window>,
     popup_tracker: &mut UtilityPopupTracker,
-    cached_wm: &mut Option<(Window, bool)>,
+    cached_wm: &mut Option<Window>,
 ) -> Result<()> {
     let root_geom = conn.get_geometry(root)?.reply()?;
-    let (viewport_w, viewport_h) =
-        read_workarea(conn, root, atoms, root_geom.width, root_geom.height);
+    let workarea = read_workarea(conn, root, atoms, root_geom.width, root_geom.height);
     let selkies_wm = detect_selkies_wm(conn, root, atoms, cached_wm);
     let windows = read_client_list(conn, root, atoms)?;
     centered_dialogs.retain(|w| windows.contains(w));
-    popup_tracker.retain_present(&windows);
     if tracked_main.is_some_and(|w| !windows.contains(&w)) {
         *tracked_main = None;
     }
@@ -856,13 +917,12 @@ fn fit_wechat_windows(
         root,
         atoms,
         &candidates,
-        viewport_w,
-        viewport_h,
+        workarea,
         selkies_wm,
         popup_tracker,
     );
 
-    let Some(selection) = select_window_to_fit(&candidates, *tracked_main, viewport_w, viewport_h)
+    let Some(selection) = select_window_to_fit_in_workarea(&candidates, *tracked_main, workarea)
     else {
         if moved_popup {
             conn.flush()?;
@@ -901,8 +961,7 @@ fn fit_wechat_windows(
 
     match plan_fit_action(
         selection,
-        viewport_w,
-        viewport_h,
+        workarea,
         abs_x,
         abs_y,
         geom.width,
@@ -1506,6 +1565,7 @@ mod tests {
 
     #[test]
     fn plans_maximize_for_uncapped_main_window_and_bounded_move_when_capped() {
+        let wa = WorkArea::from_size(1134, 674);
         let uncapped = FitSelection {
             window: 10,
             kind: FitTargetKind::Main,
@@ -1531,19 +1591,19 @@ mod tests {
         };
 
         assert_eq!(
-            plan_fit_action(uncapped, 1134, 674, 0, 0, 1134, 674, none),
+            plan_fit_action(uncapped, wa, 0, 0, 1134, 674, none),
             FitAction::Maximize
         );
         assert_eq!(
-            plan_fit_action(uncapped, 1134, 674, 0, 0, 1134, 674, horz_only),
+            plan_fit_action(uncapped, wa, 0, 0, 1134, 674, horz_only),
             FitAction::Maximize
         );
         assert_eq!(
-            plan_fit_action(uncapped, 1134, 674, 0, 0, 1134, 674, vert_only),
+            plan_fit_action(uncapped, wa, 0, 0, 1134, 674, vert_only),
             FitAction::Maximize
         );
         assert_eq!(
-            plan_fit_action(uncapped, 1134, 674, 0, 0, 1134, 674, both),
+            plan_fit_action(uncapped, wa, 0, 0, 1134, 674, both),
             FitAction::None
         );
 
@@ -1563,27 +1623,70 @@ mod tests {
                 max_height: Some(678),
             },
         };
-        let selected_above_cap =
-            select_window_to_fit(std::slice::from_ref(&capped_main), None, 1488, 678).unwrap();
+        let wa_above_cap = WorkArea::from_size(1488, 678);
+        let selected_above_cap = select_window_to_fit_in_workarea(
+            std::slice::from_ref(&capped_main),
+            None,
+            wa_above_cap,
+        )
+        .unwrap();
         assert_eq!(
-            plan_fit_action(selected_above_cap, 1488, 678, 0, 0, 1488, 678, both),
+            plan_fit_action(selected_above_cap, wa_above_cap, 0, 0, 1488, 678, both),
             FitAction::ClearMaximizedAndMoveResize(selected_above_cap.geometry)
         );
         assert_eq!(
-            plan_fit_action(selected_above_cap, 1488, 678, 0, 0, 1484, 678, none),
+            plan_fit_action(selected_above_cap, wa_above_cap, 0, 0, 1484, 678, none),
             FitAction::None
         );
 
-        let selected_within_cap =
-            select_window_to_fit(std::slice::from_ref(&capped_main), None, 1280, 678).unwrap();
+        let wa_within_cap = WorkArea::from_size(1280, 678);
+        let selected_within_cap = select_window_to_fit_in_workarea(
+            std::slice::from_ref(&capped_main),
+            None,
+            wa_within_cap,
+        )
+        .unwrap();
         assert_eq!(
-            plan_fit_action(selected_within_cap, 1280, 678, 0, 0, 1280, 678, none),
+            plan_fit_action(selected_within_cap, wa_within_cap, 0, 0, 1280, 678, none),
             FitAction::Maximize
+        );
+
+        let one_px_cap = WindowCandidate {
+            window: 0x1600015,
+            wm_class: "wechat\0wechat".to_string(),
+            primary_type: PrimaryWindowType::Normal,
+            is_transient: false,
+            has_auxiliary_state: false,
+            width: 1134,
+            height: 674,
+            hints: SizeHints {
+                position: None,
+                min_width: Some(420),
+                min_height: Some(408),
+                max_width: Some(1133),
+                max_height: Some(674),
+            },
+        };
+        let selected_one_px_cap =
+            select_window_to_fit_in_workarea(std::slice::from_ref(&one_px_cap), None, wa).unwrap();
+        assert_eq!(
+            plan_fit_action(selected_one_px_cap, wa, 0, 0, 1134, 674, none),
+            FitAction::ClearMaximizedAndMoveResize(TargetGeometry {
+                x: 0,
+                y: 0,
+                width: 1133,
+                height: 674,
+            })
+        );
+        assert_eq!(
+            plan_fit_action(selected_one_px_cap, wa, 0, 0, 1133, 674, none),
+            FitAction::None
         );
     }
 
     #[test]
     fn plans_unmaximize_and_center_for_login_dialog_including_single_axis_maximized() {
+        let wa = WorkArea::from_size(1280, 800);
         let target = TargetGeometry {
             x: 450,
             y: 150,
@@ -1610,24 +1713,98 @@ mod tests {
         };
 
         assert_eq!(
-            plan_fit_action(selection, 1280, 800, 450, 150, 380, 500, none),
+            plan_fit_action(selection, wa, 450, 150, 380, 500, none),
             FitAction::None
         );
         assert_eq!(
-            plan_fit_action(selection, 1280, 800, 450, 150, 380, 500, both),
+            plan_fit_action(selection, wa, 450, 150, 380, 500, both),
             FitAction::ClearMaximizedAndMoveResize(target)
         );
         assert_eq!(
-            plan_fit_action(selection, 1280, 800, 450, 150, 380, 500, horz_only),
+            plan_fit_action(selection, wa, 450, 150, 380, 500, horz_only),
             FitAction::ClearMaximizedAndMoveResize(target)
         );
         assert_eq!(
-            plan_fit_action(selection, 1280, 800, 450, 150, 380, 500, vert_only),
+            plan_fit_action(selection, wa, 450, 150, 380, 500, vert_only),
             FitAction::ClearMaximizedAndMoveResize(target)
         );
         assert_eq!(
-            plan_fit_action(selection, 1280, 800, 0, 0, 380, 500, none),
+            plan_fit_action(selection, wa, 0, 0, 380, 500, none),
             FitAction::ClearMaximizedAndMoveResize(target)
+        );
+    }
+
+    #[test]
+    fn preserves_nonzero_workarea_origin_for_windows_and_popups() {
+        let wa = WorkArea {
+            x: 1280,
+            y: 40,
+            width: 1134,
+            height: 674,
+        };
+        let login = WindowCandidate {
+            window: 5,
+            wm_class: "wechat\0wechat".to_string(),
+            primary_type: PrimaryWindowType::Dialog,
+            is_transient: false,
+            has_auxiliary_state: false,
+            width: 380,
+            height: 500,
+            hints: fixed_hints(380, 500),
+        };
+        let login_sel = select_window_to_fit_in_workarea(&[login], None, wa).unwrap();
+        assert_eq!(
+            login_sel.geometry,
+            TargetGeometry {
+                x: 1657,
+                y: 127,
+                width: 380,
+                height: 500,
+            }
+        );
+
+        let capped_main = WindowCandidate {
+            window: 10,
+            wm_class: "wechat\0wechat".to_string(),
+            primary_type: PrimaryWindowType::Normal,
+            is_transient: false,
+            has_auxiliary_state: false,
+            width: 1000,
+            height: 600,
+            hints: SizeHints {
+                position: None,
+                min_width: Some(420),
+                min_height: Some(408),
+                max_width: Some(1000),
+                max_height: Some(600),
+            },
+        };
+        let main_sel = select_window_to_fit_in_workarea(&[capped_main], None, wa).unwrap();
+        assert_eq!(
+            main_sel.geometry,
+            TargetGeometry {
+                x: 1280,
+                y: 40,
+                width: 1000,
+                height: 600,
+            }
+        );
+
+        let popup_hints = SizeHints {
+            position: Some((1600, 480)),
+            ..SizeHints::default()
+        };
+        assert_eq!(
+            compute_utility_popup_position(1280, 40, 332, 88, popup_hints, wa),
+            Some((1600, 480))
+        );
+        let clamped_hints = SizeHints {
+            position: Some((2350, 700)),
+            ..SizeHints::default()
+        };
+        assert_eq!(
+            compute_utility_popup_position(1280, 40, 332, 88, clamped_hints, wa),
+            Some((2082, 626))
         );
     }
 
@@ -1678,12 +1855,13 @@ mod tests {
 
     #[test]
     fn repositions_utility_popup_from_origin_to_clamped_hint_position() {
+        let wa = WorkArea::from_size(1134, 674);
         let hints = SizeHints {
             position: Some((320, 440)),
             ..SizeHints::default()
         };
         assert_eq!(
-            compute_utility_popup_position(0, 0, 332, 88, hints, 1134, 674),
+            compute_utility_popup_position(0, 0, 332, 88, hints, wa),
             Some((320, 440))
         );
 
@@ -1692,12 +1870,12 @@ mod tests {
             ..SizeHints::default()
         };
         assert_eq!(
-            compute_utility_popup_position(0, 0, 332, 88, offscreen, 1134, 674),
+            compute_utility_popup_position(0, 0, 332, 88, offscreen, wa),
             Some((802, 586))
         );
 
         assert_eq!(
-            compute_utility_popup_position(320, 440, 332, 88, hints, 1134, 674),
+            compute_utility_popup_position(320, 440, 332, 88, hints, wa),
             None
         );
 
@@ -1706,13 +1884,14 @@ mod tests {
             ..SizeHints::default()
         };
         assert_eq!(
-            compute_utility_popup_position(0, 0, 332, 88, origin_hint, 1134, 674),
+            compute_utility_popup_position(0, 0, 332, 88, origin_hint, wa),
             None
         );
     }
 
     #[test]
     fn popup_tracker_handles_delayed_hints_and_same_xid_remap() {
+        let wa = WorkArea::from_size(1134, 674);
         let mut tracker = UtilityPopupTracker::default();
         let popup_xid: Window = 0x1200025;
         let missing_hints = SizeHints::default();
@@ -1726,19 +1905,19 @@ mod tests {
         };
 
         assert_eq!(
-            tracker.evaluate(popup_xid, 0, 0, 332, 88, missing_hints, 1134, 674),
+            tracker.evaluate(popup_xid, 0, 0, 332, 88, missing_hints, wa),
             None
         );
         assert!(tracker.has_pending());
 
         assert_eq!(
-            tracker.evaluate(popup_xid, 0, 0, 332, 88, first_pos, 1134, 674),
+            tracker.evaluate(popup_xid, 0, 0, 332, 88, first_pos, wa),
             Some((320, 440))
         );
         assert!(tracker.has_pending());
 
         assert_eq!(
-            tracker.evaluate(popup_xid, 320, 440, 332, 88, first_pos, 1134, 674),
+            tracker.evaluate(popup_xid, 320, 440, 332, 88, first_pos, wa),
             None
         );
         assert!(!tracker.has_pending());
@@ -1746,28 +1925,46 @@ mod tests {
         // Same XID unmapped and remapped between polls: lifecycle event invalidates cache.
         assert!(tracker.invalidate(popup_xid));
         assert_eq!(
-            tracker.evaluate(popup_xid, 0, 0, 332, 88, second_pos, 1134, 674),
+            tracker.evaluate(popup_xid, 0, 0, 332, 88, second_pos, wa),
             Some((410, 460))
         );
         assert_eq!(
-            tracker.evaluate(popup_xid, 410, 460, 332, 88, second_pos, 1134, 674),
+            tracker.evaluate(popup_xid, 410, 460, 332, 88, second_pos, wa),
             None
         );
         assert!(!tracker.has_pending());
     }
 
     #[test]
-    fn popup_tracker_bounds_rechecks_when_popup_stays_at_origin() {
+    fn popup_tracker_bounds_rechecks_and_retires_ineligible_or_cleared_entries() {
+        let wa = WorkArea::from_size(1134, 674);
         let mut tracker = UtilityPopupTracker::default();
         let popup_xid: Window = 0x1200099;
         let missing_hints = SizeHints::default();
 
         for _ in 0..MAX_POPUP_ORIGIN_RECHECKS {
             assert_eq!(
-                tracker.evaluate(popup_xid, 0, 0, 200, 80, missing_hints, 1134, 674),
+                tracker.evaluate(popup_xid, 0, 0, 200, 80, missing_hints, wa),
                 None
             );
         }
+        assert!(!tracker.has_pending());
+
+        let reclassified_xid: Window = 0x12000aa;
+        assert_eq!(
+            tracker.evaluate(reclassified_xid, 0, 0, 200, 80, missing_hints, wa),
+            None
+        );
+        assert!(tracker.has_pending());
+        tracker.retain_present(&[]);
+        assert!(!tracker.has_pending());
+
+        assert_eq!(
+            tracker.evaluate(reclassified_xid, 0, 0, 200, 80, missing_hints, wa),
+            None
+        );
+        assert!(tracker.has_pending());
+        tracker.clear();
         assert!(!tracker.has_pending());
     }
 }
