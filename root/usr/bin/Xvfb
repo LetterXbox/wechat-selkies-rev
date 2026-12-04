@@ -1,0 +1,15 @@
+#!/bin/sh
+has_maxclients=0
+has_help=0
+has_display=0
+for arg in "$@"; do
+  case "${arg}" in
+    -maxclients) has_maxclients=1 ;;
+    -help|--help|-h|-version|--version) has_help=1 ;;
+    :[0-9]*|-displayfd) has_display=1 ;;
+  esac
+done
+if [ "${has_maxclients}" -eq 0 ] && [ "${has_help}" -eq 0 ] && [ "${has_display}" -eq 1 ]; then
+  exec /usr/local/libexec/selkies/Xvfb "$@" -maxclients 1024
+fi
+exec /usr/local/libexec/selkies/Xvfb "$@"

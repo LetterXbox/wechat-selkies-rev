@@ -97,13 +97,16 @@ RUN selkies-privileged-files restore && \
     chmod 0700 /var/lib/wechat-selkies/staging && \
     chown -R 1000:1000 /etc/service && \
     chown 1000:1000 /config && \
-    usermod -d /config ubuntu
+    usermod -d /config ubuntu && \
+    test -x /usr/local/libexec/selkies/Xvfb && \
+    rm -f /usr/bin/Xvfb
 
 COPY --chown=0:0 --from=supervisor-builder /build/wechat-supervisor /usr/local/bin/wechat-supervisor
 COPY --chown=0:0 versions/wechat.json /etc/wechat-selkies/wechat.json
 COPY --chown=0:0 root/ /
 
 RUN chmod 0755 \
+      /usr/bin/Xvfb \
       /usr/local/bin/wechat-supervisor \
       /usr/local/bin/wechat-entrypoint \
       /etc/xdg/openbox/autostart \
@@ -112,7 +115,10 @@ RUN chmod 0755 \
       /etc/wechat-selkies/wechat.json \
       /etc/xdg/openbox/rc.xml \
       /etc/xdg/openbox/menu.xml \
-      /etc/xdg/labwc/menu.xml
+      /etc/xdg/labwc/menu.xml && \
+    xvfb_help="$(/usr/bin/Xvfb -help 2>&1 || true)" && \
+    printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
+    printf '%s\n' "${xvfb_help}" | grep -q -- '-maxclients'
 
 RUN if [ "${INSTALL_WECHAT_AT_BUILD}" = "true" ]; then \
       /usr/local/bin/wechat-supervisor bootstrap \

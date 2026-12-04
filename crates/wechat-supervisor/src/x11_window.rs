@@ -1,17 +1,22 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, IoSlice};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
-    Window,
+    Kill, Window,
 };
 use x11rb::protocol::Event;
-use x11rb::rust_connection::RustConnection;
+use x11rb::reexports::x11rb_protocol::{parse_display, xauth};
+use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
+use x11rb::utils::RawFdContainer;
 
 use crate::health::SharedState;
 
@@ -21,6 +26,10 @@ const MIN_LOGIN_WIDTH: u32 = 200;
 const MIN_LOGIN_HEIGHT: u32 = 200;
 const GEOMETRY_TOLERANCE_PX: i32 = 2;
 const MAX_POPUP_ORIGIN_RECHECKS: u8 = 4;
+const RETAINED_REAP_THRESHOLD: u32 = 48;
+const RETAINED_REAP_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const RETAINED_REAP_NOOP_COOLDOWN: Duration = Duration::from_secs(60);
+const RETAINED_REAP_FALLBACK_INTERVAL: Duration = Duration::from_secs(300);
 
 // EWMH _NET_MOVERESIZE_WINDOW flags: NorthWest gravity (1) + X|Y|W|H (bits 8..11) + pager source (2 << 12).
 const MOVERESIZE_FLAGS: u32 = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
@@ -469,10 +478,172 @@ impl UtilityPopupTracker {
     }
 }
 
-pub fn spawn_watcher(state: Arc<SharedState>, _show_tray: bool) -> Result<JoinHandle<()>> {
+struct DeadlineStream {
+    inner: DefaultStream,
+    deadline: Instant,
+}
+
+impl Stream for DeadlineStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        let mut events: libc::c_short = 0;
+        if mode.readable() {
+            events |= libc::POLLIN;
+        }
+        if mode.writable() {
+            events |= libc::POLLOUT;
+        }
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "X11 health probe timed out",
+                ));
+            }
+            let timeout_ms =
+                remaining.as_millis().max(1).min(libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return Ok(());
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "X11 health probe timed out",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.inner.read(buf, fd_storage)
+    }
+
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.inner.write(buf, fds)
+    }
+
+    fn write_vectored(
+        &self,
+        bufs: &[IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.inner.write_vectored(bufs, fds)
+    }
+}
+
+fn probe_stream_with_deadline(
+    stream: DefaultStream,
+    screen_index: usize,
+    auth_name: Vec<u8>,
+    auth_data: Vec<u8>,
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    let timed = DeadlineStream {
+        inner: stream,
+        deadline,
+    };
+    let conn =
+        RustConnection::connect_to_stream_with_auth_info(timed, screen_index, auth_name, auth_data)
+            .map_err(|e| format!("X11 connect failed: {e}"))?;
+    conn.get_input_focus()
+        .map_err(|e| format!("X11 round-trip failed: {e}"))?
+        .reply()
+        .map_err(|e| format!("X11 reply failed: {e}"))?;
+    Ok(())
+}
+
+pub fn probe_new_client(timeout: Duration) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let parsed = parse_display::parse_display(None).map_err(|e| format!("invalid DISPLAY: {e}"))?;
+    let screen_index = parsed.screen as usize;
+    let mut last_err = None;
+    for addr in parsed.connect_instruction() {
+        match DefaultStream::connect(&addr) {
+            Ok((stream, (family, address))) => {
+                let (auth_name, auth_data) = xauth::get_auth(family, &address, parsed.display)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                return probe_stream_with_deadline(
+                    stream,
+                    screen_index,
+                    auth_name,
+                    auth_data,
+                    deadline,
+                );
+            }
+            Err(err) => last_err = Some(err.to_string()),
+        }
+    }
+    Err(format!(
+        "X11 socket connect failed: {}",
+        last_err.unwrap_or_else(|| "no address to connect to".to_string())
+    ))
+}
+
+#[derive(Debug, Default)]
+struct RetainedClientReaper {
+    last_check: Option<Instant>,
+    last_reap: Option<Instant>,
+    noop_backoff: bool,
+}
+
+impl RetainedClientReaper {
+    fn due_for_check(&self, now: Instant, has_xres: bool) -> bool {
+        let interval = if has_xres {
+            RETAINED_REAP_CHECK_INTERVAL
+        } else {
+            RETAINED_REAP_FALLBACK_INTERVAL
+        };
+        self.last_check
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval)
+    }
+
+    fn should_reap(&self, now: Instant, client_count: Option<u32>) -> bool {
+        if let Some(count) = client_count {
+            if count < RETAINED_REAP_THRESHOLD {
+                return false;
+            }
+            let cooldown = if self.noop_backoff {
+                RETAINED_REAP_NOOP_COOLDOWN
+            } else {
+                RETAINED_REAP_CHECK_INTERVAL
+            };
+            self.last_reap
+                .is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
+        } else {
+            self.last_reap
+                .is_none_or(|t| now.saturating_duration_since(t) >= RETAINED_REAP_FALLBACK_INTERVAL)
+        }
+    }
+
+    fn record_check(&mut self, now: Instant) {
+        self.last_check = Some(now);
+    }
+
+    fn record_reap(&mut self, now: Instant, freed: u32) {
+        self.last_reap = Some(now);
+        self.noop_backoff = freed == 0;
+    }
+}
+
+pub fn spawn_watcher(
+    state: Arc<SharedState>,
+    window_autofit: bool,
+    _show_tray: bool,
+) -> Result<JoinHandle<()>> {
     let handle = std::thread::Builder::new()
         .name("x11-autofit".to_string())
-        .spawn(move || watcher_loop(state))?;
+        .spawn(move || watcher_loop(state, window_autofit))?;
     Ok(handle)
 }
 
@@ -498,11 +669,11 @@ pub fn fit_once(_show_tray: bool) -> Result<()> {
     Ok(())
 }
 
-fn watcher_loop(state: Arc<SharedState>) {
+fn watcher_loop(state: Arc<SharedState>, window_autofit: bool) {
     while !state.shutdown.load(Ordering::Relaxed) {
         match x11rb::connect(None) {
             Ok((conn, screen_num)) => {
-                if let Err(err) = run_connected_loop(&conn, screen_num, &state) {
+                if let Err(err) = run_connected_loop(&conn, screen_num, &state, window_autofit) {
                     eprintln!("[wechat-x11] Disconnected from X11: {err}");
                 }
                 state.set_display_state(false, None);
@@ -515,9 +686,81 @@ fn watcher_loop(state: Arc<SharedState>) {
     }
 }
 
-fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedState) -> Result<()> {
+fn query_x11_client_count(conn: &RustConnection) -> Option<u32> {
+    let reply = conn.res_query_clients().ok()?.reply().ok()?;
+    u32::try_from(reply.clients.len()).ok()
+}
+
+fn maybe_reap_retained_clients(
+    conn: &RustConnection,
+    state: &SharedState,
+    has_xres: bool,
+    reaper: &mut RetainedClientReaper,
+) {
+    let now = Instant::now();
+    if !reaper.due_for_check(now, has_xres) {
+        return;
+    }
+    reaper.record_check(now);
+
+    let before = if has_xres {
+        let count = query_x11_client_count(conn);
+        state.set_x11_clients(count);
+        count
+    } else {
+        None
+    };
+
+    if !reaper.should_reap(now, before) {
+        return;
+    }
+
+    // Selkies's seat_desktop_windows_blocking opens short-lived X11 connections with
+    // RetainTemporary close-down mode, leaking Xvfb client slots after socket close;
+    // KillClient(AllTemporary) reaps only already-disconnected RetainTemporary clients.
+    let reaped = conn
+        .kill_client(Kill::ALL_TEMPORARY)
+        .ok()
+        .and_then(|cookie| cookie.check().ok())
+        .is_some();
+    if !reaped {
+        reaper.record_reap(now, 0);
+        return;
+    }
+
+    if let Some(before_count) = before {
+        let after = query_x11_client_count(conn);
+        state.set_x11_clients(after);
+        let freed = after
+            .map(|after_count| before_count.saturating_sub(after_count))
+            .unwrap_or(0);
+        reaper.record_reap(now, freed);
+        if freed > 0 {
+            if let Some(after_count) = after {
+                eprintln!(
+                    "[wechat-x11] Reaped {freed} retained temporary X11 client(s) ({before_count} -> {after_count})"
+                );
+            }
+        }
+    } else {
+        reaper.record_reap(now, 0);
+    }
+}
+
+fn run_connected_loop(
+    conn: &RustConnection,
+    screen_num: usize,
+    state: &SharedState,
+    window_autofit: bool,
+) -> Result<()> {
     let root = conn.setup().roots[screen_num].root;
     let atoms = Atoms::intern(conn)?;
+    let has_xres = conn
+        .res_query_version(1, 0)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some();
+    let mut reaper = RetainedClientReaper::default();
 
     let _ = conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE);
     conn.change_window_attributes(
@@ -549,16 +792,22 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
         while let Some(event) = conn.poll_for_event()? {
             match event {
                 Event::RandrScreenChangeNotify(_) => {
-                    pending_fit = true;
-                    viewport_changed = true;
+                    if window_autofit {
+                        pending_fit = true;
+                        viewport_changed = true;
+                    }
                 }
                 Event::PropertyNotify(ev) if ev.atom == atoms.net_client_list => {
-                    pending_fit = true;
-                    client_list_changed = true;
+                    if window_autofit {
+                        pending_fit = true;
+                        client_list_changed = true;
+                    }
                 }
                 Event::PropertyNotify(ev) if ev.atom == atoms.net_workarea => {
-                    pending_fit = true;
-                    viewport_changed = true;
+                    if window_autofit {
+                        pending_fit = true;
+                        viewport_changed = true;
+                    }
                 }
                 Event::PropertyNotify(ev) if ev.atom == atoms.net_supporting_wm_check => {
                     cached_wm = None;
@@ -584,10 +833,14 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
             state.set_display_state(true, Some((workarea.width, workarea.height)));
             if last_workarea != Some(workarea) {
                 last_workarea = Some(workarea);
-                pending_fit = true;
-                viewport_changed = true;
+                if window_autofit {
+                    pending_fit = true;
+                    viewport_changed = true;
+                }
             }
         }
+
+        maybe_reap_retained_clients(conn, state, has_xres, &mut reaper);
 
         if viewport_changed {
             centered_dialogs.clear();
@@ -611,7 +864,9 @@ fn run_connected_loop(conn: &RustConnection, screen_num: usize, state: &SharedSt
             last_fit = Instant::now();
             pending_fit = false;
             pending_recenter = false;
-        } else if client_list_changed || popup_lifecycle_event || popup_tracker.has_pending() {
+        } else if window_autofit
+            && (client_list_changed || popup_lifecycle_event || popup_tracker.has_pending())
+        {
             let _ =
                 reposition_utility_popups(conn, root, &atoms, &mut popup_tracker, &mut cached_wm);
         }
@@ -1966,5 +2221,157 @@ mod tests {
         assert!(tracker.has_pending());
         tracker.clear();
         assert!(!tracker.has_pending());
+    }
+
+    #[test]
+    fn retained_reaper_policy_respects_threshold_and_backoff() {
+        let mut reaper = RetainedClientReaper::default();
+        let t0 = Instant::now();
+
+        assert!(reaper.due_for_check(t0, true));
+        reaper.record_check(t0);
+        assert!(!reaper.due_for_check(t0 + Duration::from_secs(5), true));
+        assert!(reaper.due_for_check(t0 + RETAINED_REAP_CHECK_INTERVAL, true));
+
+        assert!(!reaper.should_reap(t0, Some(RETAINED_REAP_THRESHOLD - 1)));
+        assert!(reaper.should_reap(t0, Some(RETAINED_REAP_THRESHOLD)));
+
+        reaper.record_reap(t0, 0);
+        assert!(!reaper.should_reap(
+            t0 + RETAINED_REAP_CHECK_INTERVAL,
+            Some(RETAINED_REAP_THRESHOLD)
+        ));
+        assert!(reaper.should_reap(
+            t0 + RETAINED_REAP_NOOP_COOLDOWN,
+            Some(RETAINED_REAP_THRESHOLD)
+        ));
+
+        let t1 = t0 + RETAINED_REAP_NOOP_COOLDOWN;
+        reaper.record_reap(t1, 12);
+        assert!(reaper.should_reap(
+            t1 + RETAINED_REAP_CHECK_INTERVAL,
+            Some(RETAINED_REAP_THRESHOLD)
+        ));
+    }
+
+    #[test]
+    fn retained_reaper_falls_back_conservatively_without_xres() {
+        let mut reaper = RetainedClientReaper::default();
+        let t0 = Instant::now();
+
+        assert!(reaper.due_for_check(t0, false));
+        assert!(reaper.should_reap(t0, None));
+        reaper.record_check(t0);
+        reaper.record_reap(t0, 0);
+
+        assert!(!reaper.due_for_check(t0 + Duration::from_secs(60), false));
+        assert!(!reaper.should_reap(t0 + Duration::from_secs(60), None));
+        assert!(reaper.due_for_check(t0 + RETAINED_REAP_FALLBACK_INTERVAL, false));
+        assert!(reaper.should_reap(t0 + RETAINED_REAP_FALLBACK_INTERVAL, None));
+    }
+
+    #[test]
+    fn probe_reports_x11_max_clients_setup_failure() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wechat-supervisor-x11-probe-maxclients-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("Xtest");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut prefix = [0u8; 12];
+            let _ = stream.read_exact(&mut prefix);
+            let reason = b"Maximum number of clients reached";
+            let pad = (4 - (reason.len() % 4)) % 4;
+            let words = ((reason.len() + pad) / 4) as u16;
+            let mut reply = Vec::with_capacity(8 + reason.len() + pad);
+            reply.push(0);
+            reply.push(reason.len() as u8);
+            reply.extend_from_slice(&11u16.to_ne_bytes());
+            reply.extend_from_slice(&0u16.to_ne_bytes());
+            reply.extend_from_slice(&words.to_ne_bytes());
+            reply.extend_from_slice(reason);
+            reply.resize(8 + reason.len() + pad, 0);
+            let _ = stream.write_all(&reply);
+        });
+
+        let (stream, _) = DefaultStream::connect(&ConnectAddress::Socket(
+            sock_path.to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        let err = probe_stream_with_deadline(
+            stream,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            err.contains("Maximum number of clients reached"),
+            "unexpected probe error: {err}"
+        );
+    }
+
+    #[test]
+    fn probe_times_out_when_x11_server_hangs_after_accept() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wechat-supervisor-x11-probe-hang-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("Xhang");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let started = Instant::now();
+        let (stream, _) = DefaultStream::connect(&ConnectAddress::Socket(
+            sock_path.to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        let err = probe_stream_with_deadline(
+            stream,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Instant::now() + Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "probe exceeded timeout budget: {elapsed:?}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
     }
 }

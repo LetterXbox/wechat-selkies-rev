@@ -27,14 +27,8 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
 
     spawn_http_server(cfg.health_port, Arc::clone(&state))?;
 
-    let x11_handle = if cfg.window_autofit {
-        Some(x11_window::spawn_watcher(
-            Arc::clone(&state),
-            cfg.show_tray,
-        )?)
-    } else {
-        None
-    };
+    let x11_handle =
+        x11_window::spawn_watcher(Arc::clone(&state), cfg.window_autofit, cfg.show_tray)?;
 
     let notify_handle = if let Some(webhook_url) = cfg.notify_webhook_url.clone() {
         Some(notify::spawn_bridge(
@@ -116,9 +110,7 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
     stop_managed_process(&mut active_child, &mut active_pgid, &state);
     reap_stray_children();
 
-    if let Some(handle) = x11_handle {
-        let _ = handle.join();
-    }
+    let _ = x11_handle.join();
     if let Some(handle) = notify_handle {
         let _ = handle.join();
     }
