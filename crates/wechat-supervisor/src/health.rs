@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::x11_window;
@@ -38,10 +38,17 @@ struct CachedProbe {
     result: std::result::Result<(), String>,
 }
 
+#[derive(Debug)]
+struct ProbeState {
+    cached: Option<CachedProbe>,
+    in_flight: Option<mpsc::Receiver<std::result::Result<(), String>>>,
+}
+
 pub struct SharedState {
     started_at: Instant,
     inner: Mutex<InnerState>,
-    probe_cache: Mutex<Option<CachedProbe>>,
+    probe_state: Mutex<ProbeState>,
+    probe_timeout: Duration,
     display_probe: DisplayProbeFn,
     pub restart_requested: AtomicBool,
     pub fit_requested: AtomicBool,
@@ -53,7 +60,7 @@ impl fmt::Debug for SharedState {
         f.debug_struct("SharedState")
             .field("started_at", &self.started_at)
             .field("inner", &self.inner)
-            .field("probe_cache", &self.probe_cache)
+            .field("probe_timeout", &self.probe_timeout)
             .field("restart_requested", &self.restart_requested)
             .field("fit_requested", &self.fit_requested)
             .field("shutdown", &self.shutdown)
@@ -73,16 +80,32 @@ struct InnerState {
 
 impl SharedState {
     pub fn new(auto_start: bool, wechat_version: Option<String>) -> Self {
-        Self::new_with_probe(
+        Self::new_with_probe_timeout(
             auto_start,
             wechat_version,
+            X11_HEALTH_PROBE_TIMEOUT,
             Arc::new(|| x11_window::probe_new_client(X11_HEALTH_PROBE_TIMEOUT)),
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_probe(
         auto_start: bool,
         wechat_version: Option<String>,
+        display_probe: DisplayProbeFn,
+    ) -> Self {
+        Self::new_with_probe_timeout(
+            auto_start,
+            wechat_version,
+            X11_HEALTH_PROBE_TIMEOUT,
+            display_probe,
+        )
+    }
+
+    pub fn new_with_probe_timeout(
+        auto_start: bool,
+        wechat_version: Option<String>,
+        probe_timeout: Duration,
         display_probe: DisplayProbeFn,
     ) -> Self {
         Self {
@@ -95,7 +118,11 @@ impl SharedState {
                 viewport: None,
                 auto_start,
             }),
-            probe_cache: Mutex::new(None),
+            probe_state: Mutex::new(ProbeState {
+                cached: None,
+                in_flight: None,
+            }),
+            probe_timeout,
             display_probe,
             restart_requested: AtomicBool::new(false),
             fit_requested: AtomicBool::new(false),
@@ -128,8 +155,23 @@ impl SharedState {
     }
 
     fn check_display_accepting_clients(&self) -> (bool, Option<String>) {
-        let mut cache = self.probe_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.as_ref() {
+        let mut state = self.probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = state.in_flight.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    state.cached = Some(CachedProbe {
+                        checked_at: Instant::now(),
+                        result,
+                    });
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    state.in_flight = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        if let Some(entry) = state.cached.as_ref() {
             let ttl = if entry.result.is_ok() {
                 X11_HEALTH_CACHE_OK_TTL
             } else {
@@ -142,8 +184,59 @@ impl SharedState {
                 };
             }
         }
-        let result = (self.display_probe)();
-        *cache = Some(CachedProbe {
+
+        if let Some(rx) = state.in_flight.take() {
+            match rx.recv_timeout(self.probe_timeout) {
+                Ok(result) => {
+                    state.cached = Some(CachedProbe {
+                        checked_at: Instant::now(),
+                        result: result.clone(),
+                    });
+                    return match result {
+                        Ok(()) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    state.in_flight = Some(rx);
+                    let err = "X11 health probe timed out".to_string();
+                    state.cached = Some(CachedProbe {
+                        checked_at: Instant::now(),
+                        result: Err(err.clone()),
+                    });
+                    return (false, Some(err));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+        }
+
+        let probe_fn = Arc::clone(&self.display_probe);
+        let (tx, rx) = mpsc::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("x11-health-probe".to_string())
+            .spawn(move || {
+                let _ = tx.send(probe_fn());
+            })
+        {
+            let msg = format!("X11 health probe thread spawn failed: {err}");
+            state.cached = Some(CachedProbe {
+                checked_at: Instant::now(),
+                result: Err(msg.clone()),
+            });
+            return (false, Some(msg));
+        }
+
+        let result = match rx.recv_timeout(self.probe_timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                state.in_flight = Some(rx);
+                Err("X11 health probe timed out".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("X11 health probe terminated unexpectedly".to_string())
+            }
+        };
+        state.cached = Some(CachedProbe {
             checked_at: Instant::now(),
             result: result.clone(),
         });
@@ -494,6 +587,52 @@ mod tests {
             err.contains("Maximum number of clients reached"),
             "missing probe detail in error: {err}"
         );
+    }
+
+    #[test]
+    fn health_probe_bounds_stalled_probe_without_blocking_control_routes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_clone = Arc::clone(&calls);
+        let state = Arc::new(SharedState::new_with_probe_timeout(
+            false,
+            None,
+            Duration::from_millis(120),
+            Arc::new(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(())
+            }),
+        ));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = spawn_http_server_with_listener(listener, Arc::clone(&state)).unwrap();
+        let _server = ServerGuard {
+            state: Arc::clone(&state),
+            handle: Some(handle),
+        };
+
+        let started = Instant::now();
+        let err = probe_health(port).unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled probe exceeded timeout budget: {elapsed:?}"
+        );
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        send_control(port, "restart").unwrap();
+        assert!(state.restart_requested.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = release_tx.send(());
     }
 
     #[test]

@@ -109,7 +109,7 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
     stop_managed_process(&mut active_child, &mut active_pgid, &state);
     reap_stray_children();
 
-    let _ = x11_handle.join();
+    x11_handle.join_timeout(Duration::from_secs(2));
     if let Some(handle) = notify_handle {
         let _ = handle.join();
     }

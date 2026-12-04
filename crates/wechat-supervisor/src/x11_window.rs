@@ -1,14 +1,15 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IoSlice};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::errors::ParseError;
 use x11rb::protocol::randr::{self, ConnectionExt as _, NotifyMask};
 use x11rb::protocol::res::ConnectionExt as _;
 use x11rb::protocol::xproto::{
@@ -20,6 +21,7 @@ use x11rb::reexports::x11rb_protocol::parse_display::{self, ConnectAddress};
 use x11rb::reexports::x11rb_protocol::xauth;
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
+use x11rb::x11_utils::TryParse;
 
 use crate::health::SharedState;
 
@@ -649,13 +651,67 @@ fn connect_unix_bounded(
     DefaultStream::from_unix_stream(unix_stream)
 }
 
+fn resolve_tcp_addrs_bounded(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+        ]);
+    }
+    let host_owned = host.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("x11-dns".to_string())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })?;
+    loop {
+        if shutdown_requested(shutdown) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "X11 shutdown requested",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "X11 DNS lookup timed out",
+            ));
+        }
+        let slice = if shutdown.is_some() {
+            remaining.min(SHUTDOWN_POLL_SLICE)
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(slice) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("X11 DNS lookup terminated unexpectedly"))
+            }
+        }
+    }
+}
+
 fn connect_tcp_bounded(
     host: &str,
     port: u16,
     deadline: Instant,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<(DefaultStream, PeerAddr)> {
-    let addrs = (host, port).to_socket_addrs()?;
+    let addrs = resolve_tcp_addrs_bounded(host, port, deadline, shutdown)?;
     let mut last_err = None;
     for sock_addr in addrs {
         if shutdown_requested(shutdown) {
@@ -679,6 +735,53 @@ fn connect_tcp_bounded(
     Err(last_err.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::AddrNotAvailable, "no TCP address resolved")
     }))
+}
+
+fn get_auth_bounded(
+    family: xauth::Family,
+    address: Vec<u8>,
+    display: u16,
+    deadline: Instant,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("x11-xauth".to_string())
+        .spawn(move || {
+            let auth = xauth::get_auth(family, &address, display)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            let _ = tx.send(auth);
+        })?;
+    loop {
+        if shutdown_requested(shutdown) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "X11 shutdown requested",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "X11 authority lookup timed out",
+            ));
+        }
+        let slice = if shutdown.is_some() {
+            remaining.min(SHUTDOWN_POLL_SLICE)
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(slice) {
+            Ok(auth) => return Ok(auth),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other(
+                    "X11 authority lookup terminated unexpectedly",
+                ))
+            }
+        }
+    }
 }
 
 fn connect_address_bounded(
@@ -739,24 +842,35 @@ impl Stream for BoundedStream {
 }
 
 fn connect_display_bounded(
+    display: Option<&str>,
     connect_timeout: Duration,
     io_timeout: Duration,
     fixed_deadline: bool,
     shutdown: Option<Arc<AtomicBool>>,
-) -> std::result::Result<(X11Conn, usize), String> {
+) -> std::result::Result<(X11Conn, usize, bool), String> {
     let deadline = Instant::now() + connect_timeout;
-    let parsed = parse_display::parse_display(None).map_err(|e| format!("invalid DISPLAY: {e}"))?;
+    let parsed =
+        parse_display::parse_display(display).map_err(|e| format!("invalid DISPLAY: {e}"))?;
     let screen_index = parsed.screen as usize;
+    let addresses: Vec<ConnectAddress<'_>> =
+        if parsed.protocol.as_deref() == Some("unix") && parsed.host.starts_with('/') {
+            vec![ConnectAddress::Socket(parsed.host.clone())]
+        } else {
+            parsed.connect_instruction().collect()
+        };
     let mut last_err = None;
-    for addr in parsed.connect_instruction() {
+    for addr in addresses {
+        let is_local_unix = matches!(addr, ConnectAddress::Socket(_));
         match connect_address_bounded(&addr, deadline, shutdown.as_deref()) {
             Ok((stream, (family, address))) => {
-                let (auth_name, auth_data) = xauth::get_auth(family, &address, parsed.display)
-                    .unwrap_or(None)
-                    .unwrap_or_default();
-                if Instant::now() >= deadline {
-                    return Err("X11 connect timed out".to_string());
-                }
+                let (auth_name, auth_data) = get_auth_bounded(
+                    family,
+                    address,
+                    parsed.display,
+                    deadline,
+                    shutdown.as_deref(),
+                )
+                .map_err(|e| format!("X11 auth lookup failed: {e}"))?;
                 let bounded = BoundedStream {
                     inner: stream,
                     deadline: Some(deadline),
@@ -774,7 +888,7 @@ fn connect_display_bounded(
                 if !fixed_deadline {
                     conn.stream().clear_fixed_deadline();
                 }
-                return Ok((conn, screen_index));
+                return Ok((conn, screen_index, is_local_unix));
             }
             Err(err) => {
                 if err.kind() == io::ErrorKind::Interrupted
@@ -800,29 +914,17 @@ fn probe_conn_roundtrip(conn: &X11Conn) -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn probe_unix_socket_with_deadline(
-    path: &str,
-    deadline: Instant,
-    shutdown: Option<Arc<AtomicBool>>,
+pub fn probe_new_client_for_display(
+    display: Option<&str>,
+    timeout: Duration,
 ) -> std::result::Result<(), String> {
-    let (stream, _) = connect_unix_bounded(path, deadline, shutdown.as_deref())
-        .map_err(|e| format!("X11 socket connect failed: {e}"))?;
-    let bounded = BoundedStream {
-        inner: stream,
-        deadline: Some(deadline),
-        use_fixed_deadline: AtomicBool::new(true),
-        io_timeout: Duration::from_secs(1),
-        shutdown,
-    };
-    let conn = RustConnection::connect_to_stream_with_auth_info(bounded, 0, Vec::new(), Vec::new())
-        .map_err(|e| format!("X11 connect failed: {e}"))?;
+    let (conn, _screen_num, _is_local_unix) =
+        connect_display_bounded(display, timeout, timeout, true, None)?;
     probe_conn_roundtrip(&conn)
 }
 
 pub fn probe_new_client(timeout: Duration) -> std::result::Result<(), String> {
-    let (conn, _screen_num) = connect_display_bounded(timeout, timeout, true, None)?;
-    probe_conn_roundtrip(&conn)
+    probe_new_client_for_display(None, timeout)
 }
 
 fn is_wayland_session_env(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
@@ -917,42 +1019,81 @@ fn extract_mode_names(
     map
 }
 
-fn snapshot_randr_layout(
-    conn: &X11Conn,
-    root: Window,
-    screen_num: usize,
-) -> Option<RandrLayoutSnapshot> {
+struct RawReplyBytes(Vec<u8>);
+
+impl TryParse for RawReplyBytes {
+    fn try_parse(value: &[u8]) -> std::result::Result<(Self, &[u8]), ParseError> {
+        Ok((Self(value.to_vec()), &[]))
+    }
+}
+
+// Parse RRGetScreenInfo reply bytes directly because x11rb's generated parser
+// fails when a server lists multiple refresh rates for a screen size.
+fn parse_randr_screen_info_mm(reply: &[u8]) -> Option<(u32, u32)> {
+    let read_u16 = |offset: usize| -> Option<u16> {
+        Some(u16::from_ne_bytes([
+            *reply.get(offset)?,
+            *reply.get(offset + 1)?,
+        ]))
+    };
+    let n_sizes = read_u16(20)?;
+    let size_id = read_u16(22)?;
+    if size_id >= n_sizes {
+        return None;
+    }
+    let entry_offset = 32usize.checked_add(usize::from(size_id).checked_mul(8)?)?;
+    let mm_w = u32::from(read_u16(entry_offset + 4)?);
+    let mm_h = u32::from(read_u16(entry_offset + 6)?);
+    if mm_w == 0 || mm_h == 0 {
+        return None;
+    }
+    Some((mm_w, mm_h))
+}
+
+fn query_randr_screen_mm(conn: &X11Conn, root: Window) -> Option<(u32, u32)> {
+    let ext = conn
+        .extension_information(randr::X11_EXTENSION_NAME)
+        .ok()
+        .flatten()?;
+    let mut req = [0u8; 8];
+    req[0] = ext.major_opcode;
+    req[1] = 5;
+    req[2..4].copy_from_slice(&2u16.to_ne_bytes());
+    req[4..8].copy_from_slice(&root.to_ne_bytes());
+    let raw = conn
+        .send_request_with_reply::<RawReplyBytes>(&[IoSlice::new(&req)], Vec::new())
+        .ok()?
+        .reply()
+        .ok()?;
+    parse_randr_screen_info_mm(&raw.0)
+}
+
+fn snapshot_randr_layout(conn: &X11Conn, root: Window) -> Option<RandrLayoutSnapshot> {
     let geom = conn.get_geometry(root).ok()?.reply().ok()?;
+    let (mm_w, mm_h) = query_randr_screen_mm(conn, root)?;
     let res = conn.randr_get_screen_resources(root).ok()?.reply().ok()?;
     let mode_map = extract_mode_names(&res.modes, &res.names);
     let mut crtcs = Vec::new();
     for crtc in res.crtcs {
-        let Ok(ci) = conn
+        let ci = conn
             .randr_get_crtc_info(crtc, res.config_timestamp)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .ok_or(())
-        else {
-            continue;
-        };
+            .ok()?
+            .reply()
+            .ok()?;
         if ci.mode == 0 || ci.outputs.is_empty() {
             continue;
         }
-        if let Some((mode_info, mode_name)) = mode_map.get(&ci.mode) {
-            crtcs.push(ActiveCrtcSnapshot {
-                crtc,
-                x: ci.x,
-                y: ci.y,
-                rotation: ci.rotation,
-                outputs: ci.outputs,
-                mode_info: *mode_info,
-                mode_name: mode_name.clone(),
-            });
-        }
+        let (mode_info, mode_name) = mode_map.get(&ci.mode)?;
+        crtcs.push(ActiveCrtcSnapshot {
+            crtc,
+            x: ci.x,
+            y: ci.y,
+            rotation: ci.rotation,
+            outputs: ci.outputs,
+            mode_info: *mode_info,
+            mode_name: mode_name.clone(),
+        });
     }
-    let screen = &conn.setup().roots[screen_num];
-    let mm_w = u32::from(screen.width_in_millimeters).max(1);
-    let mm_h = u32::from(screen.height_in_millimeters).max(1);
     Some(RandrLayoutSnapshot {
         screen_w: geom.width,
         screen_h: geom.height,
@@ -962,12 +1103,56 @@ fn snapshot_randr_layout(
     })
 }
 
-fn plan_randr_restore<'a>(
-    before: &'a RandrLayoutSnapshot,
+fn randr_layouts_match(before: &RandrLayoutSnapshot, after: &RandrLayoutSnapshot) -> bool {
+    if before.screen_w != after.screen_w
+        || before.screen_h != after.screen_h
+        || before.crtcs.len() != after.crtcs.len()
+    {
+        return false;
+    }
+    before.crtcs.iter().all(|prev| {
+        after.crtcs.iter().any(|cur| {
+            cur.crtc == prev.crtc
+                && cur.x == prev.x
+                && cur.y == prev.y
+                && cur.rotation == prev.rotation
+                && cur.outputs == prev.outputs
+                && cur.mode_info.width == prev.mode_info.width
+                && cur.mode_info.height == prev.mode_info.height
+                && cur.mode_name == prev.mode_name
+        })
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RandrRestoreSteps {
+    grow_screen: Option<(u16, u16)>,
+    crtcs_to_apply: Vec<u32>,
+    shrink_screen: Option<(u16, u16)>,
+}
+
+fn plan_randr_restore_steps(
+    before: &RandrLayoutSnapshot,
     after: &RandrLayoutSnapshot,
-) -> Vec<&'a ActiveCrtcSnapshot> {
+) -> RandrRestoreSteps {
+    if randr_layouts_match(before, after) {
+        return RandrRestoreSteps {
+            grow_screen: None,
+            crtcs_to_apply: Vec::new(),
+            shrink_screen: None,
+        };
+    }
+
+    let inter_w = before.screen_w.max(after.screen_w);
+    let inter_h = before.screen_h.max(after.screen_h);
+    let grow_screen = if inter_w > after.screen_w || inter_h > after.screen_h {
+        Some((inter_w, inter_h))
+    } else {
+        None
+    };
+
     let screen_changed = before.screen_w != after.screen_w || before.screen_h != after.screen_h;
-    let mut reverted = Vec::new();
+    let mut crtcs_to_apply = Vec::new();
     for prev in &before.crtcs {
         let preserved = after.crtcs.iter().any(|cur| {
             cur.crtc == prev.crtc
@@ -980,83 +1165,93 @@ fn plan_randr_restore<'a>(
                 && cur.mode_name == prev.mode_name
         });
         if !preserved || screen_changed {
-            reverted.push(prev);
+            crtcs_to_apply.push(prev.crtc);
         }
     }
-    reverted
+
+    let shrink_screen = if before.screen_w < inter_w || before.screen_h < inter_h {
+        Some((before.screen_w, before.screen_h))
+    } else {
+        None
+    };
+
+    RandrRestoreSteps {
+        grow_screen,
+        crtcs_to_apply,
+        shrink_screen,
+    }
 }
 
-fn restore_randr_layout_if_reverted(
+fn scaled_mm(px: u16, ref_px: u16, ref_mm: u32) -> u32 {
+    if ref_px == 0 {
+        return ref_mm.max(1);
+    }
+    ((u64::from(px) * u64::from(ref_mm.max(1))) / u64::from(ref_px)).max(1) as u32
+}
+
+fn apply_randr_restore(
     conn: &X11Conn,
     root: Window,
-    screen_num: usize,
     before: &RandrLayoutSnapshot,
-) {
-    let Some(after) = snapshot_randr_layout(conn, root, screen_num) else {
-        return;
-    };
-    let to_restore = plan_randr_restore(before, &after);
-    if to_restore.is_empty()
-        && before.screen_w == after.screen_w
-        && before.screen_h == after.screen_h
+    after: &RandrLayoutSnapshot,
+) -> std::result::Result<bool, String> {
+    let steps = plan_randr_restore_steps(before, after);
+    if steps.grow_screen.is_none()
+        && steps.crtcs_to_apply.is_empty()
+        && steps.shrink_screen.is_none()
     {
-        return;
+        return Ok(false);
     }
 
-    let Ok(res) = conn
+    let res = conn
         .randr_get_screen_resources(root)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .ok_or(())
-    else {
-        return;
-    };
+        .map_err(|e| format!("GetScreenResources: {e}"))?
+        .reply()
+        .map_err(|e| format!("GetScreenResources reply: {e}"))?;
     let existing = extract_mode_names(&res.modes, &res.names);
 
-    let mut restored_modes: Vec<(&ActiveCrtcSnapshot, u32)> = Vec::with_capacity(to_restore.len());
-    for crtc in to_restore {
-        let mode_id = existing
-            .iter()
-            .find(|(_, (info, name))| {
-                info.width == crtc.mode_info.width
-                    && info.height == crtc.mode_info.height
-                    && *name == crtc.mode_name
-            })
-            .map(|(&id, _)| id)
-            .or_else(|| {
+    let mut modes_to_apply: Vec<(&ActiveCrtcSnapshot, u32)> =
+        Vec::with_capacity(steps.crtcs_to_apply.len());
+    for crtc_id in &steps.crtcs_to_apply {
+        let Some(crtc) = before.crtcs.iter().find(|c| c.crtc == *crtc_id) else {
+            continue;
+        };
+        let mode_id = match existing.iter().find(|(_, (info, name))| {
+            info.width == crtc.mode_info.width
+                && info.height == crtc.mode_info.height
+                && *name == crtc.mode_name
+        }) {
+            Some((&id, _)) => id,
+            None => {
                 let mut info = crtc.mode_info;
                 info.id = 0;
                 conn.randr_create_mode(root, info, &crtc.mode_name)
-                    .ok()?
+                    .map_err(|e| format!("CreateMode: {e}"))?
                     .reply()
-                    .ok()
-                    .map(|r| r.mode)
-            });
-        let Some(mode_id) = mode_id else {
-            continue;
+                    .map_err(|e| format!("CreateMode reply: {e}"))?
+                    .mode
+            }
         };
         for &output in &crtc.outputs {
             let _ = conn
                 .randr_add_output_mode(output, mode_id)
-                .ok()
-                .and_then(|c| c.check().ok());
+                .map_err(|e| format!("AddOutputMode: {e}"))?
+                .check();
         }
-        restored_modes.push((crtc, mode_id));
+        modes_to_apply.push((crtc, mode_id));
     }
 
-    let _ = conn
-        .randr_set_screen_size(
-            root,
-            before.screen_w,
-            before.screen_h,
-            before.mm_w,
-            before.mm_h,
-        )
-        .ok()
-        .and_then(|c| c.check().ok());
+    if let Some((grow_w, grow_h)) = steps.grow_screen {
+        let mm_w = scaled_mm(grow_w, before.screen_w, before.mm_w);
+        let mm_h = scaled_mm(grow_h, before.screen_h, before.mm_h);
+        conn.randr_set_screen_size(root, grow_w, grow_h, mm_w, mm_h)
+            .map_err(|e| format!("SetScreenSize grow: {e}"))?
+            .check()
+            .map_err(|e| format!("SetScreenSize grow reply: {e}"))?;
+    }
 
-    for (crtc, mode_id) in restored_modes {
-        let _ = conn
+    for (crtc, mode_id) in modes_to_apply {
+        let reply = conn
             .randr_set_crtc_config(
                 crtc.crtc,
                 x11rb::CURRENT_TIME,
@@ -1067,30 +1262,143 @@ fn restore_randr_layout_if_reverted(
                 crtc.rotation,
                 &crtc.outputs,
             )
-            .ok()
-            .and_then(|c| c.reply().ok());
+            .map_err(|e| format!("SetCrtcConfig: {e}"))?
+            .reply()
+            .map_err(|e| format!("SetCrtcConfig reply: {e}"))?;
+        if reply.status != randr::SetConfig::SUCCESS {
+            return Err(format!(
+                "SetCrtcConfig failed for CRTC {} with {:?}",
+                crtc.crtc, reply.status
+            ));
+        }
     }
-    let _ = conn.flush();
-    eprintln!(
-        "[wechat-x11] Restored retained RandR layout {}x{} after reaping temporary X11 clients",
-        before.screen_w, before.screen_h
-    );
+
+    if let Some((shrink_w, shrink_h)) = steps.shrink_screen {
+        conn.randr_set_screen_size(root, shrink_w, shrink_h, before.mm_w, before.mm_h)
+            .map_err(|e| format!("SetScreenSize shrink: {e}"))?
+            .check()
+            .map_err(|e| format!("SetScreenSize shrink reply: {e}"))?;
+    }
+
+    conn.flush().map_err(|e| format!("flush: {e}"))?;
+    let verified = snapshot_randr_layout(conn, root)
+        .ok_or_else(|| "post-restore snapshot failed".to_string())?;
+    if !randr_layouts_match(before, &verified) {
+        return Err(format!(
+            "verified layout {}x{} did not match expected {}x{}",
+            verified.screen_w, verified.screen_h, before.screen_w, before.screen_h
+        ));
+    }
+    Ok(true)
+}
+
+struct ServerGrabGuard<'a> {
+    conn: &'a X11Conn,
+}
+
+impl<'a> ServerGrabGuard<'a> {
+    fn acquire(conn: &'a X11Conn) -> Option<Self> {
+        conn.grab_server().ok()?.check().ok()?;
+        Some(Self { conn })
+    }
+}
+
+impl Drop for ServerGrabGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.ungrab_server();
+        let _ = self.conn.flush();
+    }
+}
+
+fn is_selkies_xvfb_markers(
+    has_selkies_semaphore: bool,
+    has_selkies_framebuffer: bool,
+    has_pluggable_connected_output: bool,
+) -> bool {
+    has_selkies_semaphore || has_selkies_framebuffer || has_pluggable_connected_output
+}
+
+fn is_selkies_xvfb(conn: &X11Conn, root: Window) -> bool {
+    let has_selkies_semaphore = conn
+        .extension_information("SELKIES-SEMAPHORE")
+        .ok()
+        .flatten()
+        .is_some();
+    let has_selkies_framebuffer = conn
+        .extension_information("SELKIES-FRAMEBUFFER")
+        .ok()
+        .flatten()
+        .is_some();
+    let has_pluggable_connected_output = (|| -> Option<bool> {
+        let atom = conn
+            .intern_atom(true, b"Connected")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == 0 {
+            return Some(false);
+        }
+        let res = conn.randr_get_screen_resources(root).ok()?.reply().ok()?;
+        for output in res.outputs {
+            if let Ok(props) = conn
+                .randr_list_output_properties(output)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .ok_or(())
+            {
+                if props.atoms.contains(&atom) {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    })()
+    .unwrap_or(false);
+
+    is_selkies_xvfb_markers(
+        has_selkies_semaphore,
+        has_selkies_framebuffer,
+        has_pluggable_connected_output,
+    )
+}
+
+pub struct WatcherHandle {
+    done_rx: mpsc::Receiver<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WatcherHandle {
+    pub fn join_timeout(mut self, grace: Duration) {
+        if self.done_rx.recv_timeout(grace).is_ok() {
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 pub fn spawn_watcher(
     state: Arc<SharedState>,
     window_autofit: bool,
     _show_tray: bool,
-) -> Result<JoinHandle<()>> {
+) -> Result<WatcherHandle> {
+    let (done_tx, done_rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("x11-autofit".to_string())
-        .spawn(move || watcher_loop(state, window_autofit))?;
-    Ok(handle)
+        .spawn(move || {
+            let _done = done_tx;
+            watcher_loop(state, window_autofit);
+        })?;
+    Ok(WatcherHandle {
+        done_rx,
+        join: Some(handle),
+    })
 }
 
 pub fn fit_once(_show_tray: bool) -> Result<()> {
-    let (conn, screen_num) =
-        connect_display_bounded(FIT_ONCE_IO_TIMEOUT, FIT_ONCE_IO_TIMEOUT, false, None)
+    let (conn, screen_num, _) =
+        connect_display_bounded(None, FIT_ONCE_IO_TIMEOUT, FIT_ONCE_IO_TIMEOUT, false, None)
             .map_err(anyhow::Error::msg)?;
     let root = conn.setup().roots[screen_num].root;
     let atoms = Atoms::intern(&conn)?;
@@ -1126,13 +1434,16 @@ fn sleep_until_shutdown(duration: Duration, shutdown: &AtomicBool) {
 fn watcher_loop(state: Arc<SharedState>, window_autofit: bool) {
     while !state.shutdown.load(Ordering::Relaxed) {
         match connect_display_bounded(
+            None,
             WATCHER_CONNECT_TIMEOUT,
             WATCHER_IO_TIMEOUT,
             false,
             Some(Arc::clone(&state.shutdown)),
         ) {
-            Ok((conn, screen_num)) => {
-                if let Err(err) = run_connected_loop(&conn, screen_num, &state, window_autofit) {
+            Ok((conn, screen_num, is_local_unix)) => {
+                if let Err(err) =
+                    run_connected_loop(&conn, screen_num, is_local_unix, &state, window_autofit)
+                {
                     if !state.shutdown.load(Ordering::Relaxed) {
                         eprintln!("[wechat-x11] Disconnected from X11: {err}");
                     }
@@ -1174,7 +1485,6 @@ fn count_zero_resource_clients(conn: &X11Conn, client_bases: &[u32]) -> u32 {
 fn maybe_reap_retained_clients(
     conn: &X11Conn,
     root: Window,
-    screen_num: usize,
     state: &SharedState,
     reap_eligible: bool,
     reaper: &mut RetainedClientReaper,
@@ -1201,23 +1511,49 @@ fn maybe_reap_retained_clients(
         return;
     }
 
-    let before_layout = snapshot_randr_layout(conn, root, screen_num);
+    let restore_outcome = {
+        let Some(_grab) = ServerGrabGuard::acquire(conn) else {
+            reaper.record_reap(now, 0);
+            return;
+        };
+        let Some(before_layout) = snapshot_randr_layout(conn, root) else {
+            reaper.record_reap(now, 0);
+            return;
+        };
 
-    // Selkies's seat_desktop_windows_blocking opens short-lived X11 connections with
-    // RetainTemporary close-down mode, leaking zero-resource Xvfb client slots after socket close;
-    // KillClient(AllTemporary) reaps only already-disconnected RetainTemporary clients.
-    let reaped = conn
-        .kill_client(Kill::ALL_TEMPORARY)
-        .ok()
-        .and_then(|cookie| cookie.check().ok())
-        .is_some();
-    if !reaped {
-        reaper.record_reap(now, 0);
-        return;
-    }
+        // Selkies's seat_desktop_windows_blocking opens short-lived X11 connections with
+        // RetainTemporary close-down mode, leaking zero-resource Xvfb client slots after socket close;
+        // KillClient(AllTemporary) reaps only already-disconnected RetainTemporary clients.
+        let reaped = conn
+            .kill_client(Kill::ALL_TEMPORARY)
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_some();
+        if !reaped {
+            reaper.record_reap(now, 0);
+            return;
+        }
 
-    if let Some(layout) = before_layout.as_ref() {
-        restore_randr_layout_if_reverted(conn, root, screen_num, layout);
+        let after_layout = snapshot_randr_layout(conn, root);
+        match after_layout.as_ref() {
+            Some(after) => apply_randr_restore(conn, root, &before_layout, after)
+                .map(|restored| (restored, before_layout.screen_w, before_layout.screen_h)),
+            None => Err("post-reap RandR snapshot failed".to_string()),
+        }
+    };
+
+    match restore_outcome {
+        Ok((true, w, h)) => {
+            eprintln!(
+                "[wechat-x11] Restored retained RandR layout {w}x{h} after reaping temporary X11 clients"
+            );
+        }
+        Ok((false, _, _)) => {}
+        Err(err) => {
+            eprintln!(
+                "[wechat-x11] Warning: RandR verification/restore after reaping temporary X11 clients failed: {err}"
+            );
+        }
     }
 
     let after = query_x11_clients(conn).and_then(|c| u32::try_from(c.len()).ok());
@@ -1238,6 +1574,7 @@ fn maybe_reap_retained_clients(
 fn run_connected_loop(
     conn: &X11Conn,
     screen_num: usize,
+    is_local_unix: bool,
     state: &SharedState,
     window_autofit: bool,
 ) -> Result<()> {
@@ -1248,7 +1585,8 @@ fn run_connected_loop(
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some();
-    let reap_eligible = has_xres && !is_wayland_session();
+    let reap_eligible =
+        is_local_unix && has_xres && !is_wayland_session() && is_selkies_xvfb(conn, root);
     let mut reaper = RetainedClientReaper::default();
 
     let _ = conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE);
@@ -1341,7 +1679,7 @@ fn run_connected_loop(
             }
         }
 
-        maybe_reap_retained_clients(conn, root, screen_num, state, reap_eligible, &mut reaper);
+        maybe_reap_retained_clients(conn, root, state, reap_eligible, &mut reaper);
 
         if viewport_changed {
             centered_dialogs.clear();
@@ -2774,66 +3112,102 @@ mod tests {
     }
 
     #[test]
-    fn randr_restore_plan_recreates_reverted_custom_modes_only() {
-        let custom_mode = randr::ModeInfo {
-            id: 42,
-            width: 1920,
-            height: 1080,
+    fn selkies_xvfb_positive_identification_requires_xvfb_markers() {
+        assert!(!is_selkies_xvfb_markers(false, false, false));
+        assert!(is_selkies_xvfb_markers(true, false, false));
+        assert!(is_selkies_xvfb_markers(false, true, false));
+        assert!(is_selkies_xvfb_markers(false, false, true));
+    }
+
+    #[test]
+    fn parses_randr_screen_info_physical_size() {
+        let mut reply = vec![0u8; 32];
+        reply[20..22].copy_from_slice(&2u16.to_ne_bytes());
+        reply[22..24].copy_from_slice(&1u16.to_ne_bytes());
+        for (w, h, mm_w, mm_h) in [(1024u16, 768u16, 271u16, 203u16), (1920, 1080, 508, 286)] {
+            for field in [w, h, mm_w, mm_h] {
+                reply.extend_from_slice(&field.to_ne_bytes());
+            }
+        }
+        assert_eq!(parse_randr_screen_info_mm(&reply), Some((508, 286)));
+        reply[22..24].copy_from_slice(&2u16.to_ne_bytes());
+        assert_eq!(parse_randr_screen_info_mm(&reply), None);
+        assert_eq!(parse_randr_screen_info_mm(&reply[..20]), None);
+    }
+
+    #[test]
+    fn randr_restore_steps_order_grow_apply_and_shrink_safely() {
+        let make_mode = |id: u32, width: u16, height: u16, name: &[u8]| randr::ModeInfo {
+            id,
+            width,
+            height,
             dot_clock: 148_500_000,
-            hsync_start: 2008,
-            hsync_end: 2052,
-            htotal: 2200,
+            hsync_start: width + 48,
+            hsync_end: width + 80,
+            htotal: width + 160,
             hskew: 0,
-            vsync_start: 1084,
-            vsync_end: 1089,
-            vtotal: 1125,
-            name_len: 9,
+            vsync_start: height + 3,
+            vsync_end: height + 8,
+            vtotal: height + 20,
+            name_len: name.len() as u16,
             mode_flags: randr::ModeFlag::from(0u32),
         };
-        let fallback_mode = randr::ModeInfo {
-            id: 1,
-            width: 1024,
-            height: 768,
-            name_len: 8,
-            ..custom_mode
-        };
-        let before = RandrLayoutSnapshot {
-            screen_w: 1920,
-            screen_h: 1080,
-            mm_w: 508,
-            mm_h: 286,
+        let make_layout = |w: u16, h: u16, name: &[u8]| RandrLayoutSnapshot {
+            screen_w: w,
+            screen_h: h,
+            mm_w: u32::from(w) / 4,
+            mm_h: u32::from(h) / 4,
             crtcs: vec![ActiveCrtcSnapshot {
                 crtc: 10,
                 x: 0,
                 y: 0,
                 rotation: randr::Rotation::ROTATE0,
                 outputs: vec![20],
-                mode_info: custom_mode,
-                mode_name: b"1920x1080".to_vec(),
+                mode_info: make_mode(42, w, h, name),
+                mode_name: name.to_vec(),
             }],
         };
 
-        assert!(plan_randr_restore(&before, &before).is_empty());
+        let large = make_layout(1920, 1080, b"1920x1080");
+        let small = make_layout(1280, 720, b"1280x720");
+        let wide_short = make_layout(1920, 720, b"1920x720");
+        let narrow_tall = make_layout(1280, 1080, b"1280x1080");
 
-        let reverted = RandrLayoutSnapshot {
-            screen_w: 1024,
-            screen_h: 768,
-            mm_w: 271,
-            mm_h: 203,
-            crtcs: vec![ActiveCrtcSnapshot {
-                crtc: 10,
-                x: 0,
-                y: 0,
-                rotation: randr::Rotation::ROTATE0,
-                outputs: vec![20],
-                mode_info: fallback_mode,
-                mode_name: b"1024x768".to_vec(),
-            }],
-        };
-        let plan = plan_randr_restore(&before, &reverted);
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].crtc, 10);
-        assert_eq!(plan[0].mode_name, b"1920x1080");
+        assert_eq!(
+            plan_randr_restore_steps(&large, &large),
+            RandrRestoreSteps {
+                grow_screen: None,
+                crtcs_to_apply: Vec::new(),
+                shrink_screen: None,
+            }
+        );
+
+        assert_eq!(
+            plan_randr_restore_steps(&large, &small),
+            RandrRestoreSteps {
+                grow_screen: Some((1920, 1080)),
+                crtcs_to_apply: vec![10],
+                shrink_screen: None,
+            }
+        );
+
+        assert_eq!(
+            plan_randr_restore_steps(&small, &large),
+            RandrRestoreSteps {
+                grow_screen: None,
+                crtcs_to_apply: vec![10],
+                shrink_screen: Some((1280, 720)),
+            }
+        );
+
+        assert_eq!(
+            plan_randr_restore_steps(&narrow_tall, &wide_short),
+            RandrRestoreSteps {
+                grow_screen: Some((1920, 1080)),
+                crtcs_to_apply: vec![10],
+                shrink_screen: Some((1280, 1080)),
+            }
+        );
     }
 
     #[test]
@@ -2850,8 +3224,22 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_nonblocking(false);
             let mut prefix = [0u8; 12];
             let _ = stream.read_exact(&mut prefix);
             let reason = b"Maximum number of clients reached";
@@ -2868,12 +3256,8 @@ mod tests {
             let _ = stream.write_all(&reply);
         });
 
-        let err = probe_unix_socket_with_deadline(
-            &sock_path.to_string_lossy(),
-            Instant::now() + Duration::from_secs(2),
-            None,
-        )
-        .unwrap_err();
+        let display = sock_path.to_string_lossy().into_owned();
+        let err = probe_new_client_for_display(Some(&display), Duration::from_secs(2)).unwrap_err();
         let _ = server.join();
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir(&dir);
@@ -2887,7 +3271,6 @@ mod tests {
     #[test]
     fn probe_times_out_when_x11_server_hangs_after_accept() {
         use std::os::unix::net::UnixListener;
-        use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!(
             "wechat-supervisor-x11-probe-hang-{}",
@@ -2899,18 +3282,28 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let (done_tx, done_rx) = mpsc::channel::<()>();
 
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
 
+        let display = sock_path.to_string_lossy().into_owned();
         let started = Instant::now();
-        let err = probe_unix_socket_with_deadline(
-            &sock_path.to_string_lossy(),
-            Instant::now() + Duration::from_millis(150),
-            None,
-        )
-        .unwrap_err();
+        let err =
+            probe_new_client_for_display(Some(&display), Duration::from_millis(150)).unwrap_err();
         let elapsed = started.elapsed();
         let _ = done_tx.send(());
         let _ = server.join();
@@ -2970,13 +3363,10 @@ mod tests {
         }
         assert!(!fillers.is_empty(), "expected at least one queued client");
 
+        let display = path_str.clone();
         let started = Instant::now();
-        let err = probe_unix_socket_with_deadline(
-            &path_str,
-            Instant::now() + Duration::from_millis(150),
-            None,
-        )
-        .unwrap_err();
+        let err =
+            probe_new_client_for_display(Some(&display), Duration::from_millis(150)).unwrap_err();
         let elapsed = started.elapsed();
 
         drop(fillers);
@@ -2995,9 +3385,90 @@ mod tests {
     }
 
     #[test]
+    fn probe_times_out_when_xauthority_stalls() {
+        const CHILD_DISPLAY_ENV: &str = "WECHAT_SUPERVISOR_TEST_XAUTH_DISPLAY";
+        if let Ok(display) = std::env::var(CHILD_DISPLAY_ENV) {
+            let started = Instant::now();
+            let err = probe_new_client_for_display(Some(&display), Duration::from_millis(150))
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "xauth stall exceeded timeout budget: {elapsed:?}"
+            );
+            assert!(
+                err.to_ascii_lowercase().contains("timed out"),
+                "expected xauth timeout error, got: {err}"
+            );
+            return;
+        }
+
+        use std::ffi::CString;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wechat-supervisor-x11-xauth-stall-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("Xxauth");
+        let fifo_path = dir.join("Xauthority.fifo");
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&fifo_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let c_fifo = CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        listener.set_nonblocking(true).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let display = sock_path.to_string_lossy().into_owned();
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "x11_window::tests::probe_times_out_when_xauthority_stalls",
+                "--nocapture",
+            ])
+            .env(CHILD_DISPLAY_ENV, &display)
+            .env("XAUTHORITY", &fifo_path)
+            .output()
+            .unwrap();
+
+        let _ = done_tx.send(());
+        let _ = server.join();
+        let _ = std::fs::remove_file(&fifo_path);
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            output.status.success(),
+            "xauth stall child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn watcher_cancels_promptly_on_shutdown_while_server_withholds_reply() {
         use std::os::unix::net::UnixListener;
-        use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!(
             "wechat-supervisor-x11-shutdown-{}",
@@ -3010,21 +3481,37 @@ mod tests {
         let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
 
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
             let _ = accepted_tx.send(());
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let path_str = sock_path.to_string_lossy().into_owned();
+        let display = sock_path.to_string_lossy().into_owned();
         let shutdown_clone = Arc::clone(&shutdown);
         let worker = std::thread::spawn(move || {
-            probe_unix_socket_with_deadline(
-                &path_str,
-                Instant::now() + Duration::from_secs(10),
+            connect_display_bounded(
+                Some(&display),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                false,
                 Some(shutdown_clone),
             )
+            .map(|_| ())
         });
 
         accepted_rx
