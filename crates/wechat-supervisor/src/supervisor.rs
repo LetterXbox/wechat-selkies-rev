@@ -87,8 +87,7 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
                     Ok((child, pgid)) => {
                         let pid = child.id();
                         eprintln!("[wechat-supervisor] Started WeChat (pid={pid}, pgid={pgid})");
-                        state.set_wechat_pid(Some(pid));
-                        state.fit_requested.store(true, Ordering::SeqCst);
+                        mark_wechat_started(&state, pid, cfg.window_autofit);
                         active_child = Some(child);
                         active_pgid = Some(pgid);
                         last_launch = Instant::now();
@@ -208,6 +207,13 @@ fn install_signal_handlers() {
     }
 }
 
+fn mark_wechat_started(state: &SharedState, pid: u32, window_autofit: bool) {
+    state.set_wechat_pid(Some(pid));
+    if window_autofit {
+        state.fit_requested.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn backoff_delay(consecutive_failures: u32) -> Duration {
     if consecutive_failures == 0 {
         return Duration::ZERO;
@@ -228,5 +234,16 @@ mod tests {
         assert_eq!(backoff_delay(3), Duration::from_secs(4));
         assert_eq!(backoff_delay(6), Duration::from_secs(30));
         assert_eq!(backoff_delay(20), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn wechat_spawn_requests_fit_only_when_autofit_enabled() {
+        let disabled = SharedState::new(true, None);
+        mark_wechat_started(&disabled, 1234, false);
+        assert!(!disabled.fit_requested.load(Ordering::SeqCst));
+
+        let enabled = SharedState::new(true, None);
+        mark_wechat_started(&enabled, 1234, true);
+        assert!(enabled.fit_requested.load(Ordering::SeqCst));
     }
 }

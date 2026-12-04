@@ -45,7 +45,7 @@ pub struct SharedState {
     display_probe: DisplayProbeFn,
     pub restart_requested: AtomicBool,
     pub fit_requested: AtomicBool,
-    pub shutdown: AtomicBool,
+    pub shutdown: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for SharedState {
@@ -99,7 +99,7 @@ impl SharedState {
             display_probe,
             restart_requested: AtomicBool::new(false),
             fit_requested: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
