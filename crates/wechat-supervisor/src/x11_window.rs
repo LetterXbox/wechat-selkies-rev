@@ -1460,12 +1460,12 @@ struct ServerGrabGuard<'a> {
 
 impl<'a> ServerGrabGuard<'a> {
     fn acquire(conn: &'a X11Conn) -> Result<Self> {
-        conn.grab_server()?;
+        let cookie = conn.grab_server()?;
         let guard = Self {
             conn,
             released: false,
         };
-        conn.get_input_focus()?.reply()?;
+        cookie.check()?;
         Ok(guard)
     }
 
@@ -1529,10 +1529,13 @@ pub struct WatcherHandle {
 
 impl WatcherHandle {
     pub fn join_timeout(mut self, grace: Duration) {
-        if self.done_rx.recv_timeout(grace).is_ok() {
-            if let Some(handle) = self.join.take() {
-                let _ = handle.join();
+        match self.done_rx.recv_timeout(grace) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(handle) = self.join.take() {
+                    let _ = handle.join();
+                }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -1546,8 +1549,8 @@ pub fn spawn_watcher(
     let handle = std::thread::Builder::new()
         .name("x11-autofit".to_string())
         .spawn(move || {
-            let _done = done_tx;
             watcher_loop(state, window_autofit);
+            let _ = done_tx.send(());
         })?;
     Ok(WatcherHandle {
         done_rx,
@@ -3848,24 +3851,27 @@ mod tests {
                 }
             };
 
+            let handshake = |s: &mut UnixStream| -> bool {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut setup_hdr = [0u8; 12];
+                if s.read_exact(&mut setup_hdr).is_err() {
+                    return false;
+                }
+                let auth_name_len = u16::from_ne_bytes([setup_hdr[6], setup_hdr[7]]) as usize;
+                let auth_data_len = u16::from_ne_bytes([setup_hdr[8], setup_hdr[9]]) as usize;
+                let pad = |n: usize| (4 - (n % 4)) % 4;
+                let auth_len =
+                    auth_name_len + pad(auth_name_len) + auth_data_len + pad(auth_data_len);
+                let mut auth_buf = vec![0u8; auth_len];
+                s.read_exact(&mut auth_buf).is_ok()
+                    && s.write_all(&minimal_x11_setup_success_reply()).is_ok()
+            };
+
             let Some(mut s1) = accept_one(&listener) else {
                 return;
             };
-            let _ = s1.set_nonblocking(false);
-            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut setup_hdr = [0u8; 12];
-            if s1.read_exact(&mut setup_hdr).is_err() {
-                return;
-            }
-            let auth_name_len = u16::from_ne_bytes([setup_hdr[6], setup_hdr[7]]) as usize;
-            let auth_data_len = u16::from_ne_bytes([setup_hdr[8], setup_hdr[9]]) as usize;
-            let pad = |n: usize| (4 - (n % 4)) % 4;
-            let mut auth_buf =
-                vec![0u8; auth_name_len + pad(auth_name_len) + auth_data_len + pad(auth_data_len)];
-            if s1.read_exact(&mut auth_buf).is_err() {
-                return;
-            }
-            if s1.write_all(&minimal_x11_setup_success_reply()).is_err() {
+            if !handshake(&mut s1) {
                 return;
             }
             let mut seen = Vec::new();
@@ -3878,19 +3884,7 @@ mod tests {
             let Some(mut s2) = accept_one(&listener) else {
                 return;
             };
-            let _ = s2.set_nonblocking(false);
-            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
-            if s2.read_exact(&mut setup_hdr).is_err() {
-                return;
-            }
-            let auth_name_len = u16::from_ne_bytes([setup_hdr[6], setup_hdr[7]]) as usize;
-            let auth_data_len = u16::from_ne_bytes([setup_hdr[8], setup_hdr[9]]) as usize;
-            let mut auth_buf =
-                vec![0u8; auth_name_len + pad(auth_name_len) + auth_data_len + pad(auth_data_len)];
-            if s2.read_exact(&mut auth_buf).is_err() {
-                return;
-            }
-            if s2.write_all(&minimal_x11_setup_success_reply()).is_err() {
+            if !handshake(&mut s2) {
                 return;
             }
             let mut grab_req = [0u8; 4];
@@ -3906,6 +3900,30 @@ mod tests {
                 seen2.push(req[0]);
             }
             let _ = opcodes_tx.send(seen2);
+
+            let Some(mut s3) = accept_one(&listener) else {
+                return;
+            };
+            if !handshake(&mut s3) {
+                return;
+            }
+            if s3.read_exact(&mut grab_req).is_ok() && s3.read_exact(&mut focus_req).is_ok() {
+                let mut err_pkt = [0u8; 32];
+                err_pkt[0] = 0;
+                err_pkt[1] = 10;
+                err_pkt[2..4].copy_from_slice(&1u16.to_ne_bytes());
+                err_pkt[10] = 36;
+                let _ = s3.write_all(&err_pkt);
+                let mut focus_reply = [0u8; 32];
+                focus_reply[0] = 1;
+                focus_reply[2..4].copy_from_slice(&2u16.to_ne_bytes());
+                let _ = s3.write_all(&focus_reply);
+            }
+            let mut seen3 = Vec::new();
+            while s3.read_exact(&mut req).is_ok() {
+                seen3.push(req[0]);
+            }
+            let _ = opcodes_tx.send(seen3);
         });
 
         let display = sock_path.to_string_lossy().into_owned();
@@ -3954,6 +3972,22 @@ mod tests {
             seen2.contains(&37),
             "expected UngrabServer (37), got {seen2:?}"
         );
+
+        let (conn3, _, _) = connect_display_bounded(
+            Some(&display),
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            false,
+            None,
+        )
+        .unwrap();
+        let rejected_err = ServerGrabGuard::acquire(&conn3).err();
+        drop(conn3);
+        assert!(
+            rejected_err.is_some(),
+            "acquire must fail when server rejects GrabServer with X11 error"
+        );
+        let _ = opcodes_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let _ = server.join();
         let _ = std::fs::remove_file(&sock_path);
