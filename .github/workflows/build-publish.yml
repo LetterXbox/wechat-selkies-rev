@@ -88,6 +88,10 @@ jobs:
             test ! -d /opt/wechat
             test ! -e /usr/share/icons/hicolor/128x128/apps/wechat.png
             test ! -e /usr/bin/sudo-root
+            test -x /usr/local/libexec/selkies/Xvfb
+            test -x /usr/bin/Xvfb
+            /usr/bin/Xvfb -help 2>&1 | grep -q -- "-glamor"
+            /usr/bin/Xvfb -help 2>&1 | grep -q -- "-maxclients"
             /usr/local/bin/wechat-supervisor --version
             test -x /usr/local/bin/wechat-entrypoint
             test -r /etc/xdg/openbox/rc.xml
@@ -103,12 +107,61 @@ jobs:
           '
           docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
             set -eu
-            for p in / /root /usr /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/apt /var/lib/apt/lists /var/lib/dbus /var/lib/dpkg /var/lib/wechat-selkies /bin/bash; do
+            for p in / /root /usr /usr/bin/Xvfb /usr/share /usr/local /usr/local/bin /usr/local/bin/wechat-entrypoint /usr/local/bin/wechat-supervisor /etc /etc/wechat-selkies /var /var/lib /var/lib/apt /var/lib/apt/lists /var/lib/dbus /var/lib/dpkg /var/lib/wechat-selkies /bin/bash; do
               if [ -w "${p}" ]; then
                 echo "Expected ${p} to be non-writable by UID 1000" >&2
                 exit 1
               fi
             done
+          '
+          docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
+            set -eu
+            check_xvfb() {
+              disp="$1"
+              shift
+              want="$1"
+              shift
+              forbid="$1"
+              shift
+              /usr/bin/Xvfb "${disp}" "$@" -nolisten tcp -noreset >/tmp/xvfb-ci.log 2>&1 &
+              xvfb_pid=$!
+              cleanup() {
+                if kill -0 "${xvfb_pid}" 2>/dev/null; then
+                  kill -TERM "${xvfb_pid}" 2>/dev/null || true
+                  for _ in 1 2 3 4 5 6 7 8 9 10; do
+                    kill -0 "${xvfb_pid}" 2>/dev/null || break
+                    sleep 0.2
+                  done
+                  if kill -0 "${xvfb_pid}" 2>/dev/null; then
+                    kill -KILL "${xvfb_pid}" 2>/dev/null || true
+                  fi
+                fi
+                wait "${xvfb_pid}" 2>/dev/null || true
+              }
+              trap cleanup EXIT
+              ready=0
+              for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                kill -0 "${xvfb_pid}" 2>/dev/null || { cat /tmp/xvfb-ci.log >&2; exit 1; }
+                if [ -S "/tmp/.X11-unix/X${disp#:}" ]; then
+                  ready=1
+                  break
+                fi
+                sleep 0.25
+              done
+              test "${ready}" -eq 1
+              exe="$(readlink -f "/proc/${xvfb_pid}/exe")"
+              test "${exe}" = "/usr/local/libexec/selkies/Xvfb"
+              cmdline="$(tr "\0" " " < "/proc/${xvfb_pid}/cmdline")"
+              printf "%s\n" "${cmdline}" | grep -Fq -- "${want}"
+              if [ -n "${forbid}" ] && printf "%s\n" "${cmdline}" | grep -Fq -- "${forbid}"; then
+                echo "Unexpected flag ${forbid} in cmdline: ${cmdline}" >&2
+                exit 1
+              fi
+              cleanup
+              trap - EXIT
+            }
+            check_xvfb :99 "-maxclients 1024" ""
+            check_xvfb :98 "-maxclients 512" "-maxclients 1024" -maxclients 512
           '
 
       - name: Assert Pelorus refuses to start without authentication by default

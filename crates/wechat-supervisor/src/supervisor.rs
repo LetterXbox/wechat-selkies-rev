@@ -27,14 +27,8 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
 
     spawn_http_server(cfg.health_port, Arc::clone(&state))?;
 
-    let x11_handle = if cfg.window_autofit {
-        Some(x11_window::spawn_watcher(
-            Arc::clone(&state),
-            cfg.show_tray,
-        )?)
-    } else {
-        None
-    };
+    let x11_handle =
+        x11_window::spawn_watcher(Arc::clone(&state), cfg.window_autofit, cfg.show_tray)?;
 
     let notify_handle = if let Some(webhook_url) = cfg.notify_webhook_url.clone() {
         Some(notify::spawn_bridge(
@@ -93,8 +87,7 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
                     Ok((child, pgid)) => {
                         let pid = child.id();
                         eprintln!("[wechat-supervisor] Started WeChat (pid={pid}, pgid={pgid})");
-                        state.set_wechat_pid(Some(pid));
-                        state.fit_requested.store(true, Ordering::SeqCst);
+                        mark_wechat_started(&state, pid, cfg.window_autofit);
                         active_child = Some(child);
                         active_pgid = Some(pgid);
                         last_launch = Instant::now();
@@ -116,9 +109,7 @@ pub fn run_supervisor(cfg: RunConfig) -> Result<()> {
     stop_managed_process(&mut active_child, &mut active_pgid, &state);
     reap_stray_children();
 
-    if let Some(handle) = x11_handle {
-        let _ = handle.join();
-    }
+    x11_handle.join_timeout(Duration::from_secs(2));
     if let Some(handle) = notify_handle {
         let _ = handle.join();
     }
@@ -216,6 +207,13 @@ fn install_signal_handlers() {
     }
 }
 
+fn mark_wechat_started(state: &SharedState, pid: u32, window_autofit: bool) {
+    state.set_wechat_pid(Some(pid));
+    if window_autofit {
+        state.fit_requested.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn backoff_delay(consecutive_failures: u32) -> Duration {
     if consecutive_failures == 0 {
         return Duration::ZERO;
@@ -236,5 +234,16 @@ mod tests {
         assert_eq!(backoff_delay(3), Duration::from_secs(4));
         assert_eq!(backoff_delay(6), Duration::from_secs(30));
         assert_eq!(backoff_delay(20), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn wechat_spawn_requests_fit_only_when_autofit_enabled() {
+        let disabled = SharedState::new(true, None);
+        mark_wechat_started(&disabled, 1234, false);
+        assert!(!disabled.fit_requested.load(Ordering::SeqCst));
+
+        let enabled = SharedState::new(true, None);
+        mark_wechat_started(&enabled, 1234, true);
+        assert!(enabled.fit_requested.load(Ordering::SeqCst));
     }
 }
