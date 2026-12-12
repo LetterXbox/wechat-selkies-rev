@@ -10,6 +10,7 @@ WeChat is the only application in the container; Docker-in-Docker, desktop shell
 
 - **Hardware video encoding.** Encodes H.264, VP9, and H.265 with Intel or AMD VA-API, or NVIDIA NVENC, and decodes in the browser through WebCodecs.
 - **Native Chinese IME.** Uses your device's local Pinyin or CJK input method directly in the browser, with no `fcitx` inside the container.
+- **[Local file attachments](docs/deployment.md#local-file-attachments-experimental-x11) (experimental, X11).** Drag and drop files into a chat or open your computer's file picker with **F9** or **Files → Attach to WeChat**. In supported browsers, you can also copy files from your file manager and paste them into the chat. To enable attachments, set `WECHAT_FILE_ATTACHMENTS=true` in `.env` and recreate the container.
 - **Viewport window fitting & search focus fix.** Resizes WeChat to match your browser tab, centers fixed-size dialogs such as the QR login window, and prevents WeChat's search suggestions popup from stealing focus from the search box.
 - **Persistent auto-login.** Preserves `/etc/machine-id` and the container hostname so WeChat stays logged in across image upgrades.
 - **Rust process supervisor.** Restarts WeChat on exit with backoff, reaps `WeChatAppEx` helper processes, and serves local health checks.
