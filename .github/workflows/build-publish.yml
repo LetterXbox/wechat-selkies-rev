@@ -80,6 +80,20 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Check the attachment client and exercise the X11 transfer source
+        run: |
+          docker run --rm --user 1000:1000 --entrypoint /bin/sh wechat-selkies-rev:ci-check -ec '
+            test -r /usr/local/libexec/wechat_attachments.py
+            test -r /usr/local/share/wechat-client/index.html
+            test -r /usr/local/share/doc/wechat-client/client-source.tar.gz
+            /usr/bin/python3 -I -B -c "import dbus, gi, Xlib"
+            selkies --help | grep -q -- --file-dialogs
+          '
+          sudo apt-get update
+          sudo apt-get install -y python3-dbus python3-gi python3-xlib dbus-x11 xauth xvfb
+          /usr/bin/python3 -B scripts/test_wechat_attachments.py
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -B scripts/test_attachment_session.py
+
       - name: Assert no WeChat binary or data is baked into the image and root startup paths are hardened
         run: |
           docker run --rm --entrypoint /bin/sh wechat-selkies-rev:ci-check -c '
