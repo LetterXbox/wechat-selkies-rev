@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 const lib = pathToFileURL(process.cwd() + '/web/selkies-web-core/lib/');
-const { createClipboardGestures } = await import(new URL('clipboard-sync.ts', lib));
+const { createClipboardGestures, createLocalClipboardSender } = await import(new URL('clipboard-sync.ts', lib));
 const { createFileDialogs } = await import(new URL('file-dialogs.ts', lib));
 const { dropFiles } = await import(new URL('wechat.ts', lib));
 const listeners = new Map();
@@ -138,4 +138,53 @@ test('F9 opens a multiple-file picker and cancellation is inert', async () => {
     dialog('ready:' + id, 'b'.repeat(32));
     assert.deepEqual(sent.slice(-4), ['kd,65507','kd,118','ku,118','ku,65507']);
     gestures.unwire();
+});
+
+test('picker waits for window focus and blocks clipboard reads on both sides of change', async () => {
+    reset();
+    gestures.wire();
+    let picker, focused = true, release;
+    document.hasFocus = () => focused;
+    document.createElement = () => (picker = { click() { focused = false; } });
+    window.isSecureContext = true;
+    Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{
+        readText: () => new Promise(resolve => { release = resolve; }),
+    }});
+    const sender = createLocalClipboardSender({
+        isChromium: true, isSharedMode: () => false, canSync: () => true, canRead: () => true,
+        binaryEnabled: () => false, sendClipboardData: async text => sent.push(text),
+        clipboardSync: { localSig: async v => v, noteLocal: () => true, echoes: () => false },
+    });
+    const oldRead = sender.readAndSend();
+    const oldRelease = release;
+    navigator.clipboard.readText = async () => 'host clipboard';
+    for (const earlyChange of [true, false]) {
+        reset();
+        fire('wechatPick');
+        fire('blur');
+        picker.files = [file];
+        if (earlyChange) picker.onchange();
+        assert.deepEqual(sent, []);
+        focused = true;
+        fire('focus');
+        await sender.readAndSend();
+        if (!earlyChange) picker.onchange();
+        await tick();
+        assert.deepEqual(sent, ['kd,65478', 'ku,65478']);
+        dialog('paste');
+        await tick();
+        await sender.readAndSend();
+        dialog('ready:' + id, 'b'.repeat(32));
+        oldRelease('stale');
+        await oldRead;
+        assert.deepEqual(answers[0].paths, [file.name]);
+        assert.deepEqual(sent, ['kd,65478','ku,65478','kd,65507','kd,118','ku,118','ku,65507']);
+    }
+    fire('wechatPick');
+    picker.oncancel();
+    focused = true;
+    await sender.readAndSend();
+    assert.equal(sent.at(-1), 'host clipboard');
+    gestures.unwire();
+    delete navigator.clipboard;
 });

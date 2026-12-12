@@ -12,6 +12,29 @@ type Transfer = {
 let active: Transfer | undefined;
 let lastDrop: string | undefined;
 let clipboardAllowed = () => false;
+let currentSend: () => Promise<void> | null = () => null;
+let pickerEpoch = 0;
+let pendingPicker: { input: Input; files?: File[] } | undefined;
+let focusTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function clipboardReadEpoch() {
+    return pendingPicker || active?.kind === 'paste' ? null : pickerEpoch;
+}
+
+function releasePicker() {
+    clearTimeout(focusTimer);
+    pendingPicker = undefined;
+}
+
+async function resumePicker() {
+    const task = pendingPicker;
+    if (!task?.files || !document.hasFocus()) return;
+    const sending = currentSend();
+    if (sending) await sending;
+    if (pendingPicker !== task || !document.hasFocus()) return;
+    releasePicker();
+    if (task.input === controller()) begin(task.files);
+}
 
 function notice(message: string) {
     window.postMessage({ type: 'fileUpload', payload: {
@@ -31,7 +54,9 @@ function finish(message?: string) {
 }
 
 function cancel(event: Event) {
-    if (!active || !event.isTrusted) return;
+    if (!event.isTrusted) return;
+    if (event.type !== 'blur') releasePicker();
+    if (!active) return;
     finish('Attachment cancelled because focus or input changed.');
 }
 
@@ -60,11 +85,25 @@ function begin(files: File[], drop?: DragEvent) {
 }
 
 function pick() {
-    if (!controller() || navigator.userActivation?.isActive === false) return;
+    const input = controller();
+    if (!input || active || navigator.userActivation?.isActive === false) return;
+    releasePicker();
+    pickerEpoch++;
     const picker = document.createElement('input');
     picker.type = 'file';
     picker.multiple = true;
-    picker.onchange = () => begin(Array.from(picker.files ?? []));
+    const task: NonNullable<typeof pendingPicker> = { input };
+    pendingPicker = task;
+    picker.oncancel = () => { if (pendingPicker === task) releasePicker(); };
+    picker.onchange = () => {
+        if (pendingPicker !== task) return;
+        task.files = Array.from(picker.files ?? []);
+        focusTimer = setTimeout(() => {
+            releasePicker();
+            notice('Focus the chat and choose the files again.');
+        }, 5000);
+        void resumePicker();
+    };
     picker.click();
 }
 
@@ -76,7 +115,9 @@ function keydown(event: KeyboardEvent) {
     } else if (!event.repeat) cancel(event);
 }
 
-export function wireAttachments(enabled: () => boolean) {
+export function wireAttachments(enabled: () => boolean, sending: () => Promise<void> | null) {
+    currentSend = sending;
+    window.addEventListener('focus', resumePicker);
     clipboardAllowed = enabled;
     window.addEventListener('wechatPick', pick);
     window.addEventListener('keydown', keydown, true);
@@ -85,6 +126,9 @@ export function wireAttachments(enabled: () => boolean) {
 }
 
 export function unwireAttachments() {
+    releasePicker();
+    currentSend = () => null;
+    window.removeEventListener('focus', resumePicker);
     finish();
     clipboardAllowed = () => false;
     window.removeEventListener('wechatPick', pick);

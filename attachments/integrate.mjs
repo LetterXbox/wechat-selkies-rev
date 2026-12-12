@@ -29,7 +29,12 @@ edit(lib + 'file-dialogs.ts', [
 ]);
 
 edit(lib + 'clipboard-sync.ts', [
-    ['import type { ClipboardDecodeStream', "import { pasteFiles, wireAttachments, unwireAttachments } from './wechat.ts';\nimport type { ClipboardDecodeStream"],
+    ['import type { ClipboardDecodeStream', "import { clipboardReadEpoch, pasteFiles, wireAttachments, unwireAttachments } from './wechat.ts';\nimport type { ClipboardDecodeStream"],
+    ['async function readAndSend(): Promise<void> {', `async function readAndSend(): Promise<void> {
+        const epoch = clipboardReadEpoch();
+        if (epoch === null) return;`],
+    ['const changed = clipboardSync.noteLocal(localSig);', `if (clipboardReadEpoch() !== epoch) return;
+                const changed = clipboardSync.noteLocal(localSig);`],
     ['let pasteSeenAt = -Infinity;', 'let pasteSeenAt = -Infinity;\n    let filePaste = false;'],
     ['const awaitsPasteEvent = !isChromium && readsClipboard;', 'const awaitsPasteEvent = (!isChromium || binaryEnabled()) && readsClipboard;'],
     ['if (isChromium && readsClipboard && !ev.repeat && readLocalClipboard)', 'if (isChromium && readsClipboard && !binaryEnabled() && !ev.repeat && readLocalClipboard)'],
@@ -57,7 +62,7 @@ edit(lib + 'clipboard-sync.ts', [
         }
         if (hasPendingServerWrite && hasPendingServerWrite()) return;
         const cd`],
-    ["window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);", `wireAttachments(() => canSync() && canRead() && binaryEnabled());
+    ["window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);", `wireAttachments(() => canSync() && canRead() && binaryEnabled(), getSendInFlight);
         window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);`],
     ["window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);", `unwireAttachments();
         window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);`],
