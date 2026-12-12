@@ -13,4 +13,8 @@ if [ "${WECHAT_SHOW_TRAY:-true}" = "true" ] && [ "${XDG_SESSION_TYPE:-x11}" != "
     --geometry 1x1+0+0 >/dev/null 2>&1 &
 fi
 
+if [ "${WECHAT_FILE_ATTACHMENTS:-false}" = "true" ]; then
+  /usr/bin/python3 -I -B /usr/local/libexec/wechat_attachments.py &
+fi
+
 exec /usr/local/bin/wechat-supervisor run

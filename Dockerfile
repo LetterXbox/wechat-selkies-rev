@@ -2,6 +2,19 @@
 
 ARG SELKIES_BASE_IMAGE=ghcr.io/selkies-project/selkies/base:main-debiantrixie
 
+FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS attachment-client
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+COPY attachments/fetch.sh /integration/
+RUN sh /integration/fetch.sh /build
+COPY attachments/ /integration/
+RUN node /integration/integrate.mjs && \
+    node --test /integration/client.test.mjs && \
+    sh scripts/ci/build-web.sh && \
+    (cd web/selkies-web-core && npm run typecheck) && \
+    tar -czf /client-source.tar.gz --exclude=node_modules --exclude=dist --exclude='*.tsbuildinfo' \
+      web scripts/ci/build-web.sh Cargo.toml docs/assets/logo LICENSE
+
 FROM --platform=$BUILDPLATFORM rust:1-slim-trixie AS supervisor-builder
 
 ARG TARGETARCH
@@ -73,6 +86,9 @@ RUN apt-get update && \
       libxrandr2 \
       libxrender1 \
       libxss1 \
+      python3-dbus \
+      python3-gi \
+      python3-xlib \
       shared-mime-info \
       stalonetray && \
     sed -i 's/^# *zh_CN\.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen && \
@@ -103,15 +119,20 @@ RUN selkies-privileged-files restore && \
 
 COPY --chown=0:0 --from=supervisor-builder /build/wechat-supervisor /usr/local/bin/wechat-supervisor
 COPY --chown=0:0 versions/wechat.json /etc/wechat-selkies/wechat.json
+COPY --chown=0:0 --from=attachment-client /build/dist/web/ /usr/local/share/wechat-client/
+COPY --chown=0:0 --from=attachment-client /client-source.tar.gz /usr/local/share/doc/wechat-client/
+COPY --chown=0:0 --from=attachment-client /build/LICENSE /usr/local/share/doc/wechat-client/LICENSE
 COPY --chown=0:0 root/ /
 
 RUN chmod 0755 \
       /usr/bin/Xvfb \
+      /usr/local/libexec \
       /usr/local/bin/wechat-supervisor \
       /usr/local/bin/wechat-entrypoint \
       /etc/xdg/openbox/autostart \
       /etc/xdg/labwc/autostart && \
     chmod 0644 \
+      /usr/local/libexec/wechat_attachments.py \
       /etc/wechat-selkies/wechat.json \
       /etc/xdg/openbox/rc.xml \
       /etc/xdg/openbox/menu.xml \
@@ -157,6 +178,7 @@ ENV HOME="/config" \
     DISABLE_DRI3="false" \
     AUTO_START_WECHAT="true" \
     WECHAT_WINDOW_AUTOFIT="true" \
+    WECHAT_FILE_ATTACHMENTS="false" \
     WECHAT_SHOW_TRAY="true" \
     WECHAT_HEALTH_PORT="8090" \
     WECHAT_MANIFEST_PATH="/etc/wechat-selkies/wechat.json" \

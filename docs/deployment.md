@@ -14,6 +14,18 @@ cp .env.example .env
 
 If your host has no `/dev/dri` GPU, remove the `devices` block and unset `DRINODE` and `DRI_NODE` before starting; see the [GPU acceleration guide](gpu-acceleration.md#4-software-fallback-no-gpu-or-troubleshooting).
 
+## Local file attachments (experimental, X11)
+
+Set `WECHAT_FILE_ATTACHMENTS=true` in `.env` and recreate the container with an image built from this revision. Use a single controlling browser tab over HTTPS or localhost, leave uploads enabled, and focus the intended WeChat chat. The standard WeChat paperclip still opens its own Linux file chooser.
+
+- Press **F9** or choose **Files → Attach to WeChat** in the sidebar to select local files.
+- Copy files in your computer’s file manager and press **Ctrl+V** (**Cmd+V** on macOS) in the composer. Some browsers expose only text or an image. Use F9 if files are missing. A single image uses Selkies’ regular image clipboard.
+- Drop files on the chat. Hold **Shift** while dropping to upload only. Folders use the original Selkies upload flow.
+
+Picker and paste require incoming binary clipboard sync and Seamless enabled. The session reserves F8 and F9. Each attachment can contain up to 64 files with distinct names. Wait for the preview and verify the recipient before sending. A focus change or new input during upload can cancel delivery. The helper cannot identify chats within a window. A successful upload alone does not confirm WeChat accepted the file.
+
+Files selected for attachment stay in the private Selkies file-dialog runtime directory until the next server start. Ordinary sidebar uploads still go to the file manager. To restore the embedded Selkies client and release the shortcuts, set `WECHAT_FILE_ATTACHMENTS=false`, recreate the container and reload the tab.
+
 ## Tailscale (no public IP required)
 
 The Tailscale sidecar gives you automatic Let's Encrypt HTTPS and tailnet-only access with no published host ports. It works behind CGNAT and requires Docker Compose v2.24 or newer.

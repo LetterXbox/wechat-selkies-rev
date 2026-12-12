@@ -30,6 +30,15 @@ is_true() {
   [[ "${value}" == "true" || "${value}" == "1" ]]
 }
 
+if is_true "${WECHAT_FILE_ATTACHMENTS:-false}"; then
+  if is_true "${SELKIES_WAYLAND-${PIXELFLUX_WAYLAND:-false}}" || ! is_true "${SELKIES_WM:-true}"; then
+    fail "WECHAT_FILE_ATTACHMENTS requires X11 and SELKIES_WM=true."
+  fi
+  export SELKIES_WEB_ROOT=/usr/local/share/wechat-client
+  export SELKIES_FILE_DIALOGS=true
+  export WECHAT_FILE_ATTACHMENTS=true
+fi
+
 # Remove the base image placeholder password so it is never silently active.
 if [[ "$(trim_ws "${PASSWD:-}")" == "mypasswd" ]]; then
   unset PASSWD
@@ -239,6 +248,7 @@ migrate_openbox_config() {
   local rc="${ob_dir}/rc.xml"
   local legacy_autostart_sha="28f7897b80afbc297002e9b6bf8c726eb291b710c7b0763275383a69f78bb4c5"
   local prev_autostart_sha="9269a5187bd2fec368671193b2b3395d6d9d49baeac42e6b51cc5fde41a7531a"
+  local tray_autostart_sha="f350c2f2f1a3aef92a2d8a2473720cc69b96f5375f3a2370f04634500ecd8884"
   local legacy_menu_sha="6b96c740469210f296701948d49a3b567e319f8b14ea627b843bb9f8fd675565"
 
   if [[ ! -d "${ob_dir}" ]]; then
@@ -249,7 +259,7 @@ migrate_openbox_config() {
     local cur_autostart_sha cur_autostart_trimmed
     cur_autostart_sha="$(sha256sum "${ob_dir}/autostart" | awk '{print $1}')"
     cur_autostart_trimmed="$(/usr/bin/python3 -I -S -c 'import sys; sys.stdout.write(open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read().strip())' "${ob_dir}/autostart")"
-    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_sha}" == "${prev_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
+    if [[ "${cur_autostart_sha}" == "${legacy_autostart_sha}" || "${cur_autostart_sha}" == "${prev_autostart_sha}" || "${cur_autostart_sha}" == "${tray_autostart_sha}" || "${cur_autostart_trimmed}" == "/scripts/start.sh" ]]; then
       cp /etc/xdg/openbox/autostart "${ob_dir}/autostart"
       chmod 0755 "${ob_dir}/autostart"
     fi

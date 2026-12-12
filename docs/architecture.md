@@ -62,3 +62,9 @@ Evaluated against live GHCR manifests and upstream source:
 
 - **`.github/workflows/build-publish.yml`:** Runs `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`; resolves `ghcr.io/selkies-project/selkies/base:main-debiantrixie` to one digest per workflow run; builds `amd64` and verifies zero Tencent binaries/icons plus the Pelorus fail-closed gate; pushes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR on `main` and version tags.
 - **`.github/workflows/track-wechat.yml`:** Runs daily (and on manual dispatch), executes `scripts/check-upstream-wechat.py` against Tencent's official URLs, and opens a pull request updating `versions/wechat.json` whenever upstream ships a new version or SHA-256.
+
+## Browser attachments
+
+The opt-in X11 path uses a checksum-pinned Selkies web client with the base image’s server. WeChat’s bundled Qt chooser does not currently request the desktop portal. A user gesture in the browser instead starts a portal request through an unprivileged X11 selection source. Selkies owns access checks, private per-request storage, upload progress and cleanup. The browser forwards the paste chord only after the source confirms clipboard ownership for that dialog ID. A drop uses XDND at the stream’s mapped pointer position. The source never types, clicks or submits a message.
+
+The client build fails if an integration point changes. When updating the client pin, verify the portal request shape, runtime directory, transport input mapping and clipboard ordering against the server in the base image. The modified Selkies client remains under MPL 2.0. Its source and license ship under `/usr/local/share/doc/wechat-client/` in the image.
