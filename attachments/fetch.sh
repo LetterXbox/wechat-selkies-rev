@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
-revision=3804ae249f1dbe9ee7990a25ae6e37fb0927df70
-digest=a65d130d2d432e0a2fa97c1cb7c7f4749b2f9bacd367b91709f0081a667d6e5e
+revision=f3941b2c0141ec8421a913a960a75988da237ce5
+digest=9fd44ec2b6a62b161fc7f267427217d5d3b67f5e2cfc4630c4cf3603b8610ecf
 mkdir -p "$1"
 cd "$1"
 curl --retry 3 -fsSL "https://codeload.github.com/selkies-project/selkies/tar.gz/$revision" -o selkies.tar.gz

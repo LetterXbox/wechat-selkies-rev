@@ -36,23 +36,24 @@ edit(lib + 'clipboard-sync.ts', [
     ['const changed = clipboardSync.noteLocal(localSig);', `if (clipboardReadEpoch() !== epoch) return;
                 const changed = clipboardSync.noteLocal(localSig);`],
     ['let pasteSeenAt = -Infinity;', 'let pasteSeenAt = -Infinity;\n    let filePaste = false;'],
-    ['const awaitsPasteEvent = !isChromium && readsClipboard;', 'const awaitsPasteEvent = (!isChromium || binaryEnabled()) && readsClipboard;'],
-    ['if (isChromium && readsClipboard && !ev.repeat && readLocalClipboard)', 'if (isChromium && readsClipboard && !binaryEnabled() && !ev.repeat && readLocalClipboard)'],
-    ['if (isChromium) ev.preventDefault();', 'if (isChromium && !binaryEnabled()) ev.preventDefault();'],
+    ['const awaitsPasteEvent = !reads && readsClipboard;', 'const awaitsPasteEvent = (!reads || binaryEnabled()) && readsClipboard;'],
+    ['if (reads && readsClipboard && !ev.repeat && readLocalClipboard)', 'if (reads && readsClipboard && !binaryEnabled() && !ev.repeat && readLocalClipboard)'],
+    ['if (reads) ev.preventDefault();', 'if (reads && !binaryEnabled()) ev.preventDefault();'],
     ['const holdStart = performance.now();', 'filePaste = false;\n            const holdStart = performance.now();'],
     ['const inflight = [];', `if (filePaste) { dropHeldPasteKeydowns(); return; }
-                if (isChromium && awaitsPasteEvent && pasteSeenAt < holdStart && readLocalClipboard) {
+                if (reads && awaitsPasteEvent && pasteSeenAt < holdStart && readLocalClipboard) {
                     pasteSeenAt = performance.now();
                     const read = readLocalClipboard().catch(() => {});
                     chordReadInFlight = read;
                     void read.then(() => { if (chordReadInFlight === read) chordReadInFlight = null; });
                 }
                 const inflight = [];`],
+    ['if (chordReads()) return;', 'if (chordReads() && !binaryEnabled()) return;'],
     ['if (hasPendingServerWrite && hasPendingServerWrite()) return;\n        const cd', `if (binaryEnabled() && pasteFiles(event)) {
             filePaste = true;
             return;
         }
-        if (isChromium) {
+        if (chordReads()) {
             if (readLocalClipboard && binaryEnabled()) {
                 const read = readLocalClipboard().catch(() => {});
                 chordReadInFlight = read;
@@ -66,8 +67,6 @@ edit(lib + 'clipboard-sync.ts', [
         window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);`],
     ["window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);", `unwireAttachments();
         window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);`],
-    ["            window.addEventListener('paste', onPaste, true);\n        }", "        }\n        window.addEventListener('paste', onPaste, true);"],
-    ["            window.removeEventListener('paste', onPaste, true);\n        }", "        }\n        window.removeEventListener('paste', onPaste, true);"],
 ]);
 
 edit('web/selkies-dashboard/src/panels/catalog-bodies.tsx', [
