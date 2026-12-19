@@ -70,7 +70,7 @@ test('paste waits for the matching clipboard receipt before forwarding Ctrl+V on
     assert.deepEqual(sent, ['kd,65478', 'ku,65478']);
     dialog('paste');
     await tick();
-    assert.deepEqual(uploads, [[file.name, 'https://example.org/session/api/file-dialog/' + id + '/upload']]);
+    assert.deepEqual(uploads, [[file.name, 'api/file-dialog/' + id + '/upload']]);
     assert.deepEqual(answers[0], { action: 'open', paths: [file.name] });
     dialog('ready:' + 'c'.repeat(32), 'b'.repeat(32));
     assert.equal(sent.length, 2);
