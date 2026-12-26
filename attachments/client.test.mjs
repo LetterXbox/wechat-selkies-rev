@@ -153,7 +153,7 @@ test('picker waits for window focus and blocks clipboard reads on both sides of 
     const sender = createLocalClipboardSender({
         isChromium: true, isSharedMode: () => false, canSync: () => true, canRead: () => true,
         binaryEnabled: () => false, sendClipboardData: async text => sent.push(text),
-        clipboardSync: { localSig: async v => v, noteLocal: () => true, echoes: () => false },
+        clipboardSync: { localSig: async v => v, noteLocal: () => true, startSend: () => {}, echoes: () => false },
     });
     const oldRead = sender.readAndSend();
     const oldRelease = release;

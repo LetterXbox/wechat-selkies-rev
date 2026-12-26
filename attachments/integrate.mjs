@@ -33,8 +33,8 @@ edit(lib + 'clipboard-sync.ts', [
     ['async function readAndSend(): Promise<void> {', `async function readAndSend(): Promise<void> {
         const epoch = clipboardReadEpoch();
         if (epoch === null) return;`],
-    ['const changed = clipboardSync.noteLocal(localSig);', `if (clipboardReadEpoch() !== epoch) return;
-                const changed = clipboardSync.noteLocal(localSig);`],
+    ['if (turn < newestFound) return;', `if (clipboardReadEpoch() !== epoch) return;
+                if (turn < newestFound) return;`],
     ['let pasteSeenAt = -Infinity;', 'let pasteSeenAt = -Infinity;\n    let filePaste = false;'],
     ['const awaitsPasteEvent = !reads && readsClipboard;', 'const awaitsPasteEvent = (!reads || binaryEnabled()) && readsClipboard;'],
     ['if (reads && readsClipboard && !ev.repeat && readLocalClipboard)', 'if (reads && readsClipboard && !binaryEnabled() && !ev.repeat && readLocalClipboard)'],
