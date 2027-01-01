@@ -2,18 +2,27 @@
 
 ARG SELKIES_BASE_IMAGE=ghcr.io/selkies-project/selkies/base:main-debiantrixie
 
-FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS attachment-client
+FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS attachment-source
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
 COPY attachments/fetch.sh /integration/
 RUN sh /integration/fetch.sh /build
+
+FROM --platform=$BUILDPLATFORM rust:1-slim-trixie AS attachment-client-wasm
+WORKDIR /build
+COPY --from=attachment-source /build ./
+RUN sh scripts/ci/build-wasm.sh /out/selkies_ui_wasm.wasm
+
+FROM attachment-source AS attachment-client
+COPY --from=attachment-client-wasm /out/selkies_ui_wasm.wasm /opt/selkies_ui_wasm.wasm
 COPY attachments/ /integration/
 RUN node /integration/integrate.mjs && \
     node --test /integration/client.test.mjs && \
-    sh scripts/ci/build-web.sh && \
+    SELKIES_UI_WASM=/opt/selkies_ui_wasm.wasm sh scripts/ci/build-web.sh && \
     (cd web/selkies-web-core && npm run typecheck) && \
     tar -czf /client-source.tar.gz --exclude=node_modules --exclude=dist --exclude='*.tsbuildinfo' \
-      web scripts/ci/build-web.sh Cargo.toml docs/assets/logo LICENSE
+      web scripts/ci/build-web.sh scripts/ci/build-wasm.sh infra/packaging/rust.sh Cargo.toml Cargo.lock crates/selkies-ui crates/selkies-ui-wasm docs/assets/logo LICENSE
 
 FROM --platform=$BUILDPLATFORM rust:1-slim-trixie AS supervisor-builder
 
