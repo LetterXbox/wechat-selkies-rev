@@ -13,16 +13,16 @@ function edit(path, replacements) {
 }
 
 edit(lib + 'file-upload.ts', [
-    ['import { randomId }', "import { dropFiles } from './wechat.ts';\nimport { randomId }"],
-    ['const entriesToProcess: FileSystemEntry[]', 'if (dropFiles(ev)) return;\n            const entriesToProcess: FileSystemEntry[]'],
+    ['import { distinctNames, randomId }', "import { dropFiles } from './wechat.ts';\nimport { distinctNames, randomId }"],
+    ['const dropped = droppedFiles(ev.dataTransfer!);', 'if (dropFiles(ev)) return;\n            const dropped = droppedFiles(ev.dataTransfer!);'],
 ]);
 
 edit(lib + 'file-dialogs.ts', [
     ['import type { FileUploader }', "import { attachmentDialog, attachmentFailed, checkAttachment } from './wechat.ts';\nimport type { FileUploader }"],
     ['if (ready) toDashboards', 'if (attachmentDialog(request, answer)) return;\n                if (ready) toDashboards'],
     ['for (const request of asked.values()) toDashboards', "for (const request of asked.values()) if (!request.title.startsWith('WeChat:')) toDashboards"],
-    ['for (const file of picked) {', `const attachment = request.title === 'WeChat:paste' || request.title === 'WeChat:drop';
-                for (const file of picked) {
+    ['for (const [i, file] of picked.entries()) {', `const attachment = request.title === 'WeChat:paste' || request.title === 'WeChat:drop';
+                for (const [i, file] of picked.entries()) {
                     if (attachment) checkAttachment(id);`],
     ['const paths = request.directory', 'if (attachment) checkAttachment(id);\n                const paths = request.directory'],
     ['accepted.delete(id);\n            console.warn', 'attachmentFailed(id);\n            accepted.delete(id);\n            console.warn'],
